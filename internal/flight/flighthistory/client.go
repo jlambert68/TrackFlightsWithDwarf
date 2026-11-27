@@ -10,6 +10,8 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -40,14 +42,16 @@ type traceSource struct {
 	primary       string
 	fallback      string
 	requiredStart time.Time
+	archiveDate   string
 }
 
 // Client retrieves readsb trace files from an ADSB.lol-compatible server.
 // Trace files are briefly cached so position refreshes and multiple map clients
 // do not repeat the same upstream request.
 type Client struct {
-	BaseURL string
-	HTTP    *http.Client
+	BaseURL    string
+	HTTP       *http.Client
+	ArchiveDir string
 
 	mu    sync.Mutex
 	cache map[string]cachedTrace
@@ -87,6 +91,11 @@ func (c *Client) Lookup(ctx context.Context, icao string, before time.Time, look
 	var firstErr error
 	loaded := false
 	for _, source := range sources {
+		if trace, ok := c.loadImportedTrace(source.archiveDate, icao); ok {
+			loaded = true
+			points = append(points, trace...)
+			continue
+		}
 		trace, found, err := c.loadTrace(ctx, source.primary, icao)
 		if err != nil {
 			if firstErr == nil {
@@ -148,11 +157,27 @@ func (c *Client) traceSources(icao string, start, before time.Time) []traceSourc
 				requiredStart: requiredStart,
 			})
 		} else {
-			sources = append(sources, traceSource{primary: fmt.Sprintf("%s/globe_history/%s/traces/%s/trace_full_%s.json", c.BaseURL, date.Format("2006/01/02"), icao[4:], icao)})
+			sources = append(sources, traceSource{
+				primary:     fmt.Sprintf("%s/globe_history/%s/traces/%s/trace_full_%s.json", c.BaseURL, date.Format("2006/01/02"), icao[4:], icao),
+				archiveDate: date.Format("2006-01-02"),
+			})
 		}
 		date = date.AddDate(0, 0, 1)
 	}
 	return sources
+}
+
+func (c *Client) loadImportedTrace(date, icao string) ([]Point, bool) {
+	if c.ArchiveDir == "" || date == "" {
+		return nil, false
+	}
+	file, err := os.Open(filepath.Join(c.ArchiveDir, date, icao[4:], "trace_full_"+icao+".json"))
+	if err != nil {
+		return nil, false
+	}
+	defer file.Close()
+	points, err := decodeTrace(io.LimitReader(file, maximumBodySize), icao)
+	return points, err == nil
 }
 
 func (c *Client) loadTrace(ctx context.Context, traceURL, icao string) ([]Point, bool, error) {

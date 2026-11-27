@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -23,6 +24,9 @@ func (s *Server) historyClient(base string) *flighthistory.Client {
 	defer s.historyMu.Unlock()
 	if s.history == nil || s.history.BaseURL != base {
 		s.history = flighthistory.NewClient(base)
+		if base == "https://adsb.lol" {
+			s.history.ArchiveDir = filepath.Join(s.dataRoot, "flight-history")
+		}
 	}
 	return s.history
 }

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import * as Cesium from 'cesium'
 import 'cesium/Build/Cesium/Widgets/CesiumWidget/CesiumWidget.css'
+import { addWeatherClouds, FlightWeather, useFlightWeather } from './FlightWeather'
 import { splitAtGaps, unresolvedSignalSegments } from '../trackHistory'
 import { captureMotion, historyDiverges, projectPosition, type Motion } from '../flightProjection'
 import { cameraViewChanged, readDefaultCamera, saveDefaultCamera, type CameraView } from '../cameraView'
@@ -30,6 +31,8 @@ type Props = {
   trails?: Map<string, Point[]>
   externalTrail?: Point[]
   externalTrails?: Map<string, Point[]>
+  replayTime?: number
+  weatherActive?: boolean
   title: string
   tileURL?: string
   terrainURL?: string
@@ -40,7 +43,7 @@ type Props = {
 
 const aircraftColor = Cesium.Color.fromCssColorString('#49d7ff')
 
-export function FlightGlobe({ aircraft, receiver, selected, onSelect, onDistances, trails, externalTrail, externalTrails, title, tileURL = 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', terrainURL = 'https://elevation3d.arcgis.com/arcgis/rest/services/WorldElevation3D/Terrain3D/ImageServer', terrainHeightMultiplier = 1, showAirports = true, liveAlerts = false }: Props) {
+export function FlightGlobe({ aircraft, receiver, selected, onSelect, onDistances, trails, externalTrail, externalTrails, replayTime, weatherActive = true, title, tileURL = 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', terrainURL = 'https://elevation3d.arcgis.com/arcgis/rest/services/WorldElevation3D/Terrain3D/ImageServer', terrainHeightMultiplier = 1, showAirports = true, liveAlerts = false }: Props) {
   const host = useRef<HTMLDivElement>(null)
   const viewer = useRef<Cesium.CesiumWidget | null>(null)
   const entities = useRef(new Map<string, Cesium.Entity>())
@@ -61,6 +64,8 @@ export function FlightGlobe({ aircraft, receiver, selected, onSelect, onDistance
   const sightEntities = useRef<Cesium.Entity[]>([])
   const projections = useRef(new Map<string, Projection>())
   const [projectionVersion, setProjectionVersion] = useState(0)
+  const weather = useFlightWeather(weatherActive, replayTime)
+  const [showClouds, setShowClouds] = useState(true)
   const selectedAircraft = aircraft.find(item => item.icao === selected)
 
   useEffect(() => {
@@ -69,10 +74,20 @@ export function FlightGlobe({ aircraft, receiver, selected, onSelect, onDistance
       baseLayer: false,
       terrainProvider: new Cesium.EllipsoidTerrainProvider(),
     })
-    next.scene.globe.baseColor = Cesium.Color.fromCssColorString('#0a1b2a')
-    next.scene.backgroundColor = Cesium.Color.fromCssColorString('#030914')
-    next.scene.globe.showGroundAtmosphere = true
-    next.scene.screenSpaceCameraController.minimumZoomDistance = 150
+    const { scene } = next
+    const { globe } = scene
+    scene.sun ??= new Cesium.Sun()
+    scene.moon ??= new Cesium.Moon()
+    scene.backgroundColor = Cesium.Color.fromCssColorString('#030914')
+    globe.baseColor = Cesium.Color.fromCssColorString('#28445d')
+    globe.showGroundAtmosphere = true
+    globe.enableLighting = true
+    globe.dynamicAtmosphereLightingFromSun = true
+    // Keep shadowed terrain visible, including the flat globe at aircraft-view heights.
+    globe.vertexShadowDarkness = 0.45
+    globe.lightingFadeOutDistance = globe.ellipsoid.minimumRadius * 0.8
+    globe.lightingFadeInDistance = globe.ellipsoid.maximumRadius * 1.08
+    scene.screenSpaceCameraController.minimumZoomDistance = 150
     const savedView = readDefaultCamera()
     if (savedView) { applyCameraView(next, savedView); hasFocused.current = true }
     next.screenSpaceEventHandler.setInputAction((event: { position: Cesium.Cartesian2 }) => {
@@ -95,6 +110,7 @@ export function FlightGlobe({ aircraft, receiver, selected, onSelect, onDistance
     }
     const updateCamera = () => { const cartographic = next.camera.positionCartographic; setCamera(`${Cesium.Math.toDegrees(cartographic.latitude).toFixed(4)}, ${Cesium.Math.toDegrees(cartographic.longitude).toFixed(4)} · ${(cartographic.height / .3048).toLocaleString(undefined, { maximumFractionDigits: 0 })} ft`) }
     next.camera.changed.addEventListener(updateCamera)
+    next.camera.moveEnd.addEventListener(updateCamera)
     updateCamera()
     viewer.current = next
     let resizeFrame = 0
@@ -103,8 +119,20 @@ export function FlightGlobe({ aircraft, receiver, selected, onSelect, onDistance
       resizeFrame = requestAnimationFrame(() => { if (!next.isDestroyed()) { next.resize(); next.scene.requestRender() } })
     })
     observer.observe(host.current)
-    return () => { observer.disconnect(); cancelAnimationFrame(resizeFrame); next.camera.changed.removeEventListener(updateCamera); next.destroy(); viewer.current = null; entities.current.clear(); receiverEntity.current = null; externalEntities.current.clear(); hasFocused.current = false }
+    return () => { observer.disconnect(); cancelAnimationFrame(resizeFrame); next.camera.changed.removeEventListener(updateCamera); next.camera.moveEnd.removeEventListener(updateCamera); next.destroy(); viewer.current = null; entities.current.clear(); receiverEntity.current = null; externalEntities.current.clear(); hasFocused.current = false }
   }, [onSelect, terrainURL, tileURL])
+
+  useEffect(() => {
+    const current = viewer.current
+    if (!current) return
+    if (replayTime === undefined) {
+      current.clock.clockStep = Cesium.ClockStep.SYSTEM_CLOCK
+    } else {
+      current.clock.shouldAnimate = false
+      current.clock.currentTime = Cesium.JulianDate.fromDate(new Date(replayTime))
+    }
+    current.scene.requestRender()
+  }, [replayTime, onSelect, terrainURL, tileURL])
 
   useEffect(() => {
     const scene = viewer.current?.scene
@@ -112,6 +140,12 @@ export function FlightGlobe({ aircraft, receiver, selected, onSelect, onDistance
     scene.verticalExaggeration = terrainHeightMultiplier
     scene.requestRender()
   }, [terrainHeightMultiplier, tileURL, terrainURL])
+
+  useEffect(() => {
+    const current = viewer.current
+    if (!current || !showClouds || !weather.grid) return
+    return addWeatherClouds(current, weather.grid, terrainHeightMultiplier)
+  }, [showClouds, weather.grid, terrainHeightMultiplier, onSelect, tileURL, terrainURL])
 
   useEffect(() => {
     const update = () => setDefaultCamera(readDefaultCamera())
@@ -168,9 +202,9 @@ export function FlightGlobe({ aircraft, receiver, selected, onSelect, onDistance
       }
     }
     if (!hasFocused.current) {
-      const focus = receiver && (receiver.latitude !== 0 || receiver.longitude !== 0) ? receiver : aircraft.find(item => item.latitude !== undefined && item.longitude !== undefined)
-      if (focus?.latitude !== undefined && focus.longitude !== undefined) {
-        current.camera.flyTo({ destination: Cesium.Cartesian3.fromDegrees(focus.longitude, focus.latitude, 18000), duration: 0 })
+      const view = initialFlightView(receiver, aircraft)
+      if (view) {
+        applyCameraView(current, view)
         hasFocused.current = true
       }
     }
@@ -287,17 +321,23 @@ export function FlightGlobe({ aircraft, receiver, selected, onSelect, onDistance
     const current = viewer.current
     if (!current) return
     const position = current.camera.positionWC
-    const saved = saveDefaultCamera({x: position.x, y: position.y, z: position.z, heading: current.camera.heading, pitch: current.camera.pitch, roll: current.camera.roll})
-    if (saved) hasFocused.current = true
-    setCameraMessage(saved ? 'Default camera position saved' : 'Could not save camera position in this browser')
+    const view = {x: position.x, y: position.y, z: position.z, heading: current.camera.heading, pitch: current.camera.pitch, roll: current.camera.roll}
+    setDefaultCamera(view)
+    hasFocused.current = true
+    const saved = saveDefaultCamera(view)
+    setCameraMessage(saved ? 'Default camera position saved' : 'Default camera position saved for this session')
   }
   const goToDefaultCamera = () => {
-    const current = viewer.current, saved = readDefaultCamera()
-    if (!current || !saved) return
-    current.camera.cancelFlight()
-    current.camera.flyTo({destination: new Cesium.Cartesian3(saved.x, saved.y, saved.z), orientation: {heading: saved.heading, pitch: saved.pitch, roll: saved.roll}, duration: 1.5})
+    const current = viewer.current
+    if (!current) return
+    const view = defaultCamera ?? initialFlightView(receiver, aircraft)
+    if (view) {
+      applyCameraView(current, view)
+    } else {
+      current.camera.flyHome(0)
+    }
     hasFocused.current = true
-    setCameraMessage('')
+    setCameraMessage(defaultCamera ? 'Default camera position restored' : 'Returned to the initial camera view')
   }
   const topDown = () => {
     const current = viewer.current
@@ -312,16 +352,31 @@ export function FlightGlobe({ aircraft, receiver, selected, onSelect, onDistance
     // Keep the event itself: the viewer is destroyed before React runs this
     // effect's cleanup when the replay globe unmounts during a date change.
     const cameraChanged = current.camera.changed
-    cameraChanged.addEventListener(update); update(); return () => { cameraChanged.removeEventListener(update) }
+    const cameraMoveEnd = current.camera.moveEnd
+    const removeChanged = cameraChanged.addEventListener(update)
+    const removeMoveEnd = cameraMoveEnd.addEventListener(update)
+    update()
+    return () => { removeChanged(); removeMoveEnd() }
   }, [receiver?.latitude, receiver?.longitude, sight.heightMeters, tileURL, terrainURL])
   const changeHeight = (feet: number) => { const current = viewer.current; if (!current) return; const pos = current.camera.positionCartographic; current.camera.setView({ destination: Cesium.Cartesian3.fromRadians(pos.longitude, pos.latitude, feet * .3048), orientation: {heading: current.camera.heading, pitch: current.camera.pitch, roll: 0} }); setCameraHeight(feet) }
   const testBell = async () => { try { audio.current ??= new AudioContext(); await audio.current.resume(); setAudioEnabled(true) } catch { setAudioEnabled(false) }; try { const response = await fetch('/api/v1/flights/sight-bell', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({test: true})}); if (!response.ok) throw new Error(); setBellStatus('Host bell active') } catch { if (audio.current?.state === 'running') { playBell(audio.current); setBellStatus('Host unavailable · using browser audio') } else setBellStatus('Host and browser audio unavailable') } }
-  return <div className="globe-shell"><div ref={host} className="cesium-globe" aria-label={title}/><details className="globe-controls" open><summary>Camera</summary><div className="camera-buttons"><button onClick={flyHome} disabled={!receiver}>Home</button><button onClick={topDown}>Top down</button><button onClick={saveCamera}>Set current as default</button><button onClick={goToDefaultCamera} disabled={!defaultCamera}>Go to default camera position</button></div><label>Camera height {cameraHeight.toLocaleString()} ft <input type="range" min="1000" max="100000" step="250" value={cameraHeight} onChange={e => changeHeight(Number(e.target.value))}/></label>{cameraMessage && <span role="status">{cameraMessage}</span>}</details><div className="globe-readout"><b>{terrainState}</b><span>Camera {camera}</span><span>From home: {cameraDistance}</span></div><div className="track-legend"><span className="received">● Received fix / fallback</span><span className="internet">━ Internet history</span>{liveAlerts && <span className="estimate">● Estimated</span>}</div><details className="sight-controls" open><summary>◇ Home sight volume</summary><p>{receiver ? `${receiver.name || "Home receiver"}: ${receiver.latitude.toFixed(5)}, ${receiver.longitude.toFixed(5)}` : "Set home coordinates in Flight map → Map configuration."}</p><p>H° bearing from north · V° elevation</p><label><input type="checkbox" checked={sight.enabled} onChange={e => setSight({...sight, enabled: e.target.checked})}/> Show sight volume</label><p>{liveAlerts ? `${inside.length} aircraft inside · ${bellStatus}` : 'Bell paused during replay or while disconnected'}</p><button onClick={() => void testBell()}>Test bell / enable audio</button><label>Range (m)<input type="number" min="100" max="200000" value={sight.rangeMeters} onChange={e => setSight({...sight, rangeMeters: Number(e.target.value)})}/></label><label>Origin height (m)<input type="number" min="-100" max="10000" value={sight.heightMeters} onChange={e => setSight({...sight, heightMeters: Number(e.target.value)})}/></label>{sight.beams.map((beam, index) => <div className="sight-beam" key={index}><span>Beam {index + 1}</span><label>H°<input type="number" min="0" max="360" value={beam.horizontal} onChange={e => setSight({...sight, beams: sight.beams.map((b, i) => i === index ? {...b, horizontal: Number(e.target.value)} : b)})}/></label><label>V°<input type="number" min="-89" max="89" value={beam.vertical} onChange={e => setSight({...sight, beams: sight.beams.map((b, i) => i === index ? {...b, vertical: Number(e.target.value)} : b)})}/></label></div>)}{!validSight(sight) && <p>Enter valid sight-volume values.</p>}<button onClick={() => setSight(defaultSight())}>Reset sight volume</button></details></div>
+  return <div className="globe-shell"><div ref={host} className="cesium-globe" aria-label={title}/><details className="globe-controls" open><summary>Camera</summary><div className="camera-buttons"><button onClick={flyHome} disabled={!receiver}>Home</button><button onClick={topDown}>Top down</button><button onClick={saveCamera}>Set current as default</button><button onClick={goToDefaultCamera}>Go to default camera position</button></div><label>Camera height {cameraHeight.toLocaleString()} ft <input type="range" min="1000" max="100000" step="250" value={cameraHeight} onChange={e => changeHeight(Number(e.target.value))}/></label>{cameraMessage && <span role="status">{cameraMessage}</span>}</details><div className="globe-readout"><b>{terrainState}</b><span>Camera {camera}</span><span>From home: {cameraDistance}</span><FlightWeather weather={weather} clouds={showClouds} onCloudsChange={setShowClouds}/></div><div className="track-legend"><span className="received">● Received fix / fallback</span><span className="internet">━ Internet history</span>{liveAlerts && <span className="estimate">● Estimated</span>}</div><details className="sight-controls" open><summary>◇ Home sight volume</summary><p>{receiver ? `${receiver.name || "Home receiver"}: ${receiver.latitude.toFixed(5)}, ${receiver.longitude.toFixed(5)}` : "Set home coordinates in Flight map → Map configuration."}</p><p>H° bearing from north · V° elevation</p><label><input type="checkbox" checked={sight.enabled} onChange={e => setSight({...sight, enabled: e.target.checked})}/> Show sight volume</label><p>{liveAlerts ? `${inside.length} aircraft inside · ${bellStatus}` : 'Bell paused during replay or while disconnected'}</p><button onClick={() => void testBell()}>Test bell / enable audio</button><label>Range (m)<input type="number" min="100" max="200000" value={sight.rangeMeters} onChange={e => setSight({...sight, rangeMeters: Number(e.target.value)})}/></label><label>Origin height (m)<input type="number" min="-100" max="10000" value={sight.heightMeters} onChange={e => setSight({...sight, heightMeters: Number(e.target.value)})}/></label>{sight.beams.map((beam, index) => <div className="sight-beam" key={index}><span>Beam {index + 1}</span><label>H°<input type="number" min="0" max="360" value={beam.horizontal} onChange={e => setSight({...sight, beams: sight.beams.map((b, i) => i === index ? {...b, horizontal: Number(e.target.value)} : b)})}/></label><label>V°<input type="number" min="-89" max="89" value={beam.vertical} onChange={e => setSight({...sight, beams: sight.beams.map((b, i) => i === index ? {...b, vertical: Number(e.target.value)} : b)})}/></label></div>)}{!validSight(sight) && <p>Enter valid sight-volume values.</p>}<button onClick={() => setSight(defaultSight())}>Reset sight volume</button></details></div>
 }
 
 type SightConfig = { enabled: boolean; rangeMeters: number; heightMeters: number; beams: {horizontal: number; vertical: number}[] }
+function initialFlightView(receiver: Point | undefined, aircraft: GlobeAircraft[]): CameraView | null {
+  const focus = receiver && (receiver.latitude !== 0 || receiver.longitude !== 0)
+    ? receiver
+    : aircraft.find(item => item.latitude !== undefined && item.longitude !== undefined)
+  if (focus?.latitude === undefined || focus.longitude === undefined) return null
+  const {x, y, z} = Cesium.Cartesian3.fromDegrees(focus.longitude, focus.latitude, 18000)
+  return {x, y, z, heading: 0, pitch: -Cesium.Math.PI_OVER_TWO, roll: 0}
+}
+
 function applyCameraView(viewer: Cesium.CesiumWidget, view: CameraView) {
+  viewer.camera.cancelFlight()
   viewer.camera.setView({destination: new Cesium.Cartesian3(view.x, view.y, view.z), orientation: {heading: view.heading, pitch: view.pitch, roll: view.roll}})
+  viewer.scene.requestRender()
 }
 function defaultSight(): SightConfig { return {enabled: true, rangeMeters: 30000, heightMeters: 18, beams: [{horizontal:240,vertical:0},{horizontal:300,vertical:0},{horizontal:300,vertical:45},{horizontal:240,vertical:45}]} }
 function validSight(s: SightConfig) { return !!s && Number.isFinite(s.rangeMeters) && s.rangeMeters >= 100 && s.rangeMeters <= 200000 && Number.isFinite(s.heightMeters) && s.heightMeters >= -100 && s.heightMeters <= 10000 && Array.isArray(s.beams) && s.beams.length === 4 && s.beams.every(b => Number.isFinite(b.horizontal) && b.horizontal >= 0 && b.horizontal <= 360 && Number.isFinite(b.vertical) && b.vertical >= -89 && b.vertical <= 89) }

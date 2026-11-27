@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -46,14 +47,15 @@ func main() {
 	flights := flight.NewService(flight.Receiver{Name: cfg.Flight.HomeName, Latitude: cfg.Flight.Latitude, Longitude: cfg.Flight.Longitude})
 	server := api.NewServer(logger, cfg, store, manager, flights, dataRoot)
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	httpServer := &http.Server{
 		Addr:              cfg.Server.ListenAddress,
-		Handler:           server.Handler(),
+		Handler:           server.HandlerWithShutdown(stop),
+		BaseContext:       func(net.Listener) context.Context { return ctx },
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	go server.RunNostr(ctx, logger)
 	go func() {
 		logger.Info("TrackFlights server started", "address", cfg.Server.ListenAddress, "dataRoot", dataRoot)
@@ -70,9 +72,11 @@ func main() {
 	<-ctx.Done()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	manager.CancelAll()
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
 		logger.Error("graceful shutdown failed", "error", err)
+	}
+	if err := manager.Shutdown(shutdownCtx); err != nil {
+		logger.Error("jobs did not finish shutting down", "error", err)
 	}
 }
 

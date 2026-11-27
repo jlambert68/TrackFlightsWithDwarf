@@ -4,11 +4,38 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestLookupUsesImportedArchiveWhenUpstreamIsBlocked(t *testing.T) {
+	const day, icao = "2026-10-08", "4d2410"
+	client := NewClient("https://adsb.lol")
+	client.ArchiveDir = t.TempDir()
+	client.now = func() time.Time { return time.Date(2026, 10, 11, 12, 0, 0, 0, time.UTC) }
+	client.HTTP = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusForbidden, Status: "403 Forbidden", Body: io.NopCloser(strings.NewReader("access blocked"))}, nil
+	})}
+	before := time.Date(2026, 10, 8, 19, 10, 0, 0, time.UTC)
+	if _, err := client.Lookup(t.Context(), icao, before, 5*time.Minute); err == nil {
+		t.Fatal("expected upstream rejection before import")
+	}
+	path := filepath.Join(client.ArchiveDir, day, "10", "trace_full_"+icao+".json")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(`{"icao":"4d2410","timestamp":1791486000,"trace":[[299,59.0,18.0,9000],[300,59.1,18.1,9200],[450,59.2,18.2,9400],[600,59.4,18.4,9700]]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	trace, err := client.Lookup(t.Context(), icao, before, 5*time.Minute)
+	if err != nil || len(trace) != 2 || trace[0].AltitudeFeet != 9200 || trace[1].AltitudeFeet != 9400 {
+		t.Fatalf("imported archive: %+v, %v", trace, err)
+	}
+}
 
 func TestLookupLoadsArchivedTraceAndTrimsToLookback(t *testing.T) {
 	before := time.Date(2026, 10, 8, 19, 10, 0, 0, time.UTC)

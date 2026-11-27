@@ -14,9 +14,50 @@ make run
 Open `http://127.0.0.1:8080`. Runtime data defaults to `./data`; set
 `TRACKFLIGHTS_DATA_ROOT` to use another location.
 
+To stop TrackFlights from the server machine, select **Shut down backend** in
+the sidebar and confirm. Running jobs are canceled before the backend exits.
+
 The service intentionally starts without SDR or DWARF hardware. `POST
 /api/v1/flights/frames` accepts a JSON object with a `frame` field containing
 one `rtl_adsb` `*HEX;` frame, which supports fixture-driven development.
+
+## Flight replay archive
+
+When direct ADSB.lol trace access is unavailable, TrackFlights can read tracks
+from the [public ADSB.lol daily archive](https://www.adsb.lol/docs/open-data/historical).
+Download the release parts for the recorded UTC day and pass them in order to
+the importer. The following command imports the October 13, 2026 release.
+
+```bash
+cat v2026.10.13-planes-readsb-prod-0.tar.aa v2026.10.13-planes-readsb-prod-0.tar.ab |
+  python3 scripts/import-flight-history.py 2026-10-13
+```
+
+The importer saves traces for aircraft in your recording under
+`data/flight-history/`. Replay uses those traces with the configured internet
+history lookback. Set `--data-root` if your recordings live outside `data/`.
+
+## Flight weather
+
+The Weather panel on Flight map and Flight replay shows conditions at the
+configured receiver. Collapse the panel to hide the readout or uncheck
+**Show 3D clouds** to hide the cloud layer. Blue rings mark the reported cloud
+base in the 3D view. Cloud base heights are shown in feet and meters above ground.
+
+In **Flight map → Map configuration**, set **Weather grid spacing (km)** and save.
+The default is 10 km on a 7 × 7 grid centered on the receiver. The drawn clouds
+represent grid samples and SMHI's reported coverage, base and top heights.
+
+The live map uses the SMHI SNOW forecast. Replay uses analysis for the selected
+UTC hour. The latest hours come from the SMHI MESAN API. Older hours come from
+SMHI's GRIDPP archive, available since 2024. To read those archived GRIB files,
+install GDAL's command-line tools on the machine running TrackFlights. On Debian,
+Ubuntu or Raspberry Pi OS, use `sudo apt install gdal-bin`.
+
+The server saves weather grids as JSON under `data/weather/forecast` and
+`data/weather/analysis` by default. Replay reuses the saved analysis when
+available. SMHI's coverage and publication delays can leave some hours or
+locations unavailable.
 
 ## Validate
 

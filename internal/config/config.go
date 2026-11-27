@@ -42,11 +42,19 @@ type FlightConfig struct {
 	TileURL                 string   `json:"tileUrl"`
 	TerrainURL              string   `json:"terrainUrl"`
 	TerrainHeightMultiplier *float64 `json:"terrainHeightMultiplier"`
+	WeatherGridSpacingKM    *int     `json:"weatherGridSpacingKm"`
 	ShowAirports            bool     `json:"showAirports"`
 	HostBellEnabled         bool     `json:"hostBellEnabled"`
 	HistoryLookbackMinutes  *int     `json:"historyLookbackMinutes"`
 	HistoryBaseURL          string   `json:"historyBaseUrl"`
 	AircraftExpirySeconds   *int     `json:"aircraftExpirySeconds"`
+}
+
+func (c FlightConfig) WeatherGridSpacing() int {
+	if c.WeatherGridSpacingKM == nil {
+		return 10
+	}
+	return *c.WeatherGridSpacingKM
 }
 
 func (c FlightConfig) AircraftExpiry() time.Duration {
@@ -80,7 +88,7 @@ func Default() Config {
 	return Config{
 		Version:  CurrentVersion,
 		Server:   ServerConfig{ListenAddress: "127.0.0.1:8080", AccessMode: "loopback"},
-		Flight:   FlightConfig{NostrEnabled: boolPointer(true), NostrRelayURL: "ws://127.0.0.1:7447", Device: "0", Gain: "auto", TrackingDir: "flights", HomeName: "Tottkällevägen 4A, Värmdö", Latitude: 59.323316, Longitude: 18.480349, TileURL: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", TerrainURL: "https://elevation3d.arcgis.com/arcgis/rest/services/WorldElevation3D/Terrain3D/ImageServer", ShowAirports: true, TerrainHeightMultiplier: floatPointer(1), HistoryLookbackMinutes: intPointer(5), HistoryBaseURL: "https://adsb.lol", AircraftExpirySeconds: intPointer(300)},
+		Flight:   FlightConfig{NostrEnabled: boolPointer(true), NostrRelayURL: "ws://127.0.0.1:7447", Device: "0", Gain: "auto", TrackingDir: "flights", HomeName: "Tottkällevägen 4A, Värmdö", Latitude: 59.323316, Longitude: 18.480349, TileURL: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", TerrainURL: "https://elevation3d.arcgis.com/arcgis/rest/services/WorldElevation3D/Terrain3D/ImageServer", ShowAirports: true, TerrainHeightMultiplier: floatPointer(1), WeatherGridSpacingKM: intPointer(10), HistoryLookbackMinutes: intPointer(5), HistoryBaseURL: "https://adsb.lol", AircraftExpirySeconds: intPointer(300)},
 		Dwarf:    DwarfConfig{Host: "192.168.88.1", Camera: "tele"},
 		Tracking: TrackingConfig{OutputDir: "events", NostrEnabled: boolPointer(true), NostrRelayURL: "ws://127.0.0.1:7448", NostrAutoStart: boolPointer(true), NostrKeyFile: "tracking/nostr.key", BlossomURL: "http://127.0.0.1:3001", NostrMinTrackDistance: floatPointer(800), OverlayBoxScale: floatPointer(4), OverlayBoxThickness: floatPointer(1.5), OverlayPathThickness: floatPointer(1)},
 	}
@@ -104,6 +112,9 @@ func (c Config) Validate() error {
 	}
 	if c.Flight.TerrainHeightMultiplier != nil && (math.IsNaN(*c.Flight.TerrainHeightMultiplier) || math.IsInf(*c.Flight.TerrainHeightMultiplier, 0) || *c.Flight.TerrainHeightMultiplier < 0.1 || *c.Flight.TerrainHeightMultiplier > 20) {
 		return errors.New("terrain height multiplier must be between 0.1 and 20")
+	}
+	if spacing := c.Flight.WeatherGridSpacing(); spacing < 3 || spacing > 50 {
+		return errors.New("weather grid spacing must be between 3 and 50 km")
 	}
 	if c.Flight.HistoryLookbackMinutes != nil && (*c.Flight.HistoryLookbackMinutes < 0 || *c.Flight.HistoryLookbackMinutes > 1440) {
 		return errors.New("flight history lookback must be between 0 and 1440 minutes")
@@ -253,6 +264,9 @@ func applyDefaults(cfg *Config) {
 	}
 	if cfg.Flight.TerrainHeightMultiplier == nil {
 		cfg.Flight.TerrainHeightMultiplier = floatPointer(1)
+	}
+	if cfg.Flight.WeatherGridSpacingKM == nil {
+		cfg.Flight.WeatherGridSpacingKM = defaults.WeatherGridSpacingKM
 	}
 	if cfg.Flight.HistoryLookbackMinutes == nil {
 		cfg.Flight.HistoryLookbackMinutes = intPointer(5)

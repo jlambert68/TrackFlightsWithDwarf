@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,6 +22,7 @@ import (
 	"github.com/jlambert/trackflights/internal/flight/flighthistory"
 	"github.com/jlambert/trackflights/internal/flight/flightroute"
 	"github.com/jlambert/trackflights/internal/jobs"
+	"github.com/jlambert/trackflights/internal/weather"
 )
 
 //go:embed static/*
@@ -43,6 +45,7 @@ type Server struct {
 	historyMu      sync.Mutex
 	metadata       *aircraft.Client
 	routes         *flightroute.Client
+	weather        *weather.Client
 	dataRoot       string
 	started        time.Time
 	bellMu         sync.Mutex
@@ -53,13 +56,26 @@ type Server struct {
 
 func NewServer(logger *slog.Logger, cfg config.Config, store *config.Store, manager *jobs.Manager, flights *flight.Service, dataRoot string) *Server {
 	flights.SetAircraftExpiry(cfg.Flight.AircraftExpiry())
-	return &Server{logger: logger, config: cfg, store: store, jobs: manager, flights: flights, history: flighthistory.NewClient("https://adsb.lol"), metadata: aircraft.NewClient("https://hexdb.io/api/v1/aircraft"), routes: flightroute.NewClient("https://api.adsbdb.com/v0/callsign"), dataRoot: dataRoot, started: time.Now().UTC(), playBell: playHostBell}
+	server := &Server{logger: logger, config: cfg, store: store, jobs: manager, flights: flights, metadata: aircraft.NewClient("https://hexdb.io/api/v1/aircraft"), routes: flightroute.NewClient("https://api.adsbdb.com/v0/callsign"), weather: weather.NewClient(filepath.Join(dataRoot, "weather")), dataRoot: dataRoot, started: time.Now().UTC(), playBell: playHostBell}
+	server.historyClient(cfg.Flight.HistoryBaseURL)
+	return server
 }
 
 func (s *Server) Handler() http.Handler {
+	return s.HandlerWithShutdown(nil)
+}
+
+func (s *Server) HandlerWithShutdown(shutdown func()) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/health", s.health)
-	mux.HandleFunc("GET /api/v1/status", s.status)
+	mux.HandleFunc("GET /api/v1/status", func(w http.ResponseWriter, r *http.Request) {
+		s.status(w, shutdown != nil && isLocalBackendRequest(r))
+	})
+	if shutdown != nil {
+		mux.HandleFunc("POST /api/v1/shutdown", func(w http.ResponseWriter, r *http.Request) {
+			shutdownBackend(w, r, shutdown)
+		})
+	}
 	mux.HandleFunc("GET /api/v1/settings", s.settings)
 	mux.HandleFunc("PUT /api/v1/settings", s.updateSettings)
 	mux.HandleFunc("GET /api/v1/jobs", s.listJobs)
@@ -77,6 +93,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/flights/history/window", s.flightHistoryWindow)
 	mux.HandleFunc("GET /api/v1/flights/history/tracks", s.flightHistoryTracks)
 	mux.HandleFunc("GET /api/v1/flights/trace", s.flightTrace)
+	mux.HandleFunc("GET /api/v1/flights/weather", s.flightWeather)
 	mux.HandleFunc("GET /api/v1/flights/photo", s.flightPhoto)
 	mux.HandleFunc("GET /api/v1/flights/metadata", s.flightMetadata)
 	mux.HandleFunc("POST /api/v1/flights/sight-bell", s.sightBell)
@@ -123,9 +140,9 @@ func (s *Server) currentConfig() config.Config {
 	defer s.configMu.RUnlock()
 	return s.config
 }
-func (s *Server) status(w http.ResponseWriter, r *http.Request) {
+func (s *Server) status(w http.ResponseWriter, canShutdown bool) {
 	_, err := os.Stat(s.dataRoot)
-	writeJSON(w, http.StatusOK, map[string]any{"version": "0.1.0", "startedAt": s.started, "uptimeSeconds": int(time.Since(s.started).Seconds()), "accessMode": s.currentConfig().Server.AccessMode, "dataRootWritable": err == nil, "services": map[string]string{"flight": "not configured", "dwarf": "not configured", "tracking": "idle", "publishing": "not configured"}})
+	writeJSON(w, http.StatusOK, map[string]any{"version": "0.1.0", "startedAt": s.started, "uptimeSeconds": int(time.Since(s.started).Seconds()), "accessMode": s.currentConfig().Server.AccessMode, "canShutdownBackend": canShutdown, "dataRootWritable": err == nil, "services": map[string]string{"flight": "not configured", "dwarf": "not configured", "tracking": "idle", "publishing": "not configured"}})
 }
 func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.currentConfig())
@@ -146,6 +163,9 @@ func (s *Server) updateSettings(w http.ResponseWriter, r *http.Request) {
 		if cfg.Flight.NostrPublisher == "" {
 			cfg.Flight.NostrPublisher = current.NostrPublisher
 		}
+	}
+	if cfg.Flight.WeatherGridSpacingKM == nil {
+		cfg.Flight.WeatherGridSpacingKM = s.currentConfig().Flight.WeatherGridSpacingKM
 	}
 	if err := s.store.Save(cfg); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
