@@ -3,6 +3,9 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"image/jpeg"
+	"image/png"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +16,41 @@ import (
 	"testing"
 	"time"
 )
+
+func TestTrackingUploadRejectsOversizedRequest(t *testing.T) {
+	s := newTestServer(t)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/tracking/inputs", nil)
+	req.ContentLength = maxTrackingVideoBytes + (1 << 20) + 1
+	res := httptest.NewRecorder()
+	s.Handler().ServeHTTP(res, req)
+	if res.Code != http.StatusRequestEntityTooLarge || !strings.Contains(res.Body.String(), "10 GiB") {
+		t.Fatalf("oversized upload: %d %q", res.Code, res.Body.String())
+	}
+}
+
+func TestTrackingUploadDiscardsIncompleteVideo(t *testing.T) {
+	s := newTestServer(t)
+	var data bytes.Buffer
+	writer := multipart.NewWriter(&data)
+	part, err := writer.CreateFormFile("video", "interrupted.mp4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := part.Write([]byte("partial file with no closing multipart boundary")); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/tracking/inputs", &data)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	res := httptest.NewRecorder()
+	s.Handler().ServeHTTP(res, req)
+	if res.Code != http.StatusBadRequest {
+		t.Fatalf("incomplete upload: %d %q", res.Code, res.Body.String())
+	}
+	files, err := os.ReadDir(s.trackingRoot())
+	if err != nil || len(files) != 0 {
+		t.Fatalf("incomplete upload left files: %v, %v", files, err)
+	}
+}
 
 func TestTrackingVideoAndWorker(t *testing.T) {
 	s := newTestServer(t)
@@ -46,7 +84,7 @@ func TestTrackingVideoAndWorker(t *testing.T) {
 		t.Fatal(err)
 	}
 	res = httptest.NewRecorder()
-	s.Handler().ServeHTTP(res, httptest.NewRequest(http.MethodPost, "/api/v1/tracking/start", strings.NewReader(`{"mode":"file","input":"`+upload.ID+`","profile":"general"}`)))
+	s.Handler().ServeHTTP(res, httptest.NewRequest(http.MethodPost, "/api/v1/tracking/start", strings.NewReader(`{"mode":"file","input":"`+upload.ID+`","profile":"general","trackingAreaPercent":75}`)))
 	if res.Code != 202 {
 		t.Fatal(res.Code, res.Body.String())
 	}
@@ -65,6 +103,9 @@ func TestTrackingVideoAndWorker(t *testing.T) {
 	if err != nil || !strings.Contains(string(args), "-original=true\n") {
 		t.Fatalf("original event video is not enabled by default: %s %v", args, err)
 	}
+	if !strings.Contains(string(args), "-tracking-area-percent\n75\n") {
+		t.Fatalf("tracking area did not reach the worker: %s", args)
+	}
 	res = httptest.NewRecorder()
 	s.Handler().ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/api/v1/tracking/preview", nil))
 	if res.Code != 200 || !bytes.Equal(res.Body.Bytes(), []byte{0xff, 0xd8, 0xff, 0xd9}) {
@@ -74,6 +115,14 @@ func TestTrackingVideoAndWorker(t *testing.T) {
 	s.Handler().ServeHTTP(res, httptest.NewRequest(http.MethodPost, "/api/v1/tracking/start", strings.NewReader(`{"mode":"file","input":"`+upload.ID+`","profile":"general","threshold":256}`)))
 	if res.Code != 400 {
 		t.Fatalf("invalid threshold status %d", res.Code)
+	}
+	for _, invalidArea := range []string{"0", "101"} {
+		res = httptest.NewRecorder()
+		body := `{"mode":"file","input":"` + upload.ID + `","profile":"general","trackingAreaPercent":` + invalidArea + `}`
+		s.Handler().ServeHTTP(res, httptest.NewRequest(http.MethodPost, "/api/v1/tracking/start", strings.NewReader(body)))
+		if res.Code != 400 {
+			t.Fatalf("tracking area %s: got status %d, want 400", invalidArea, res.Code)
+		}
 	}
 	res = httptest.NewRecorder()
 	s.Handler().ServeHTTP(res, httptest.NewRequest(http.MethodPost, "/api/v1/tracking/start", strings.NewReader(`{"mode":"file","input":"../secret.mp4","profile":"general"}`)))
@@ -203,7 +252,7 @@ func TestTrackingOpenCVIntegration(t *testing.T) {
 	}
 	json.Unmarshal(res.Body.Bytes(), &upload)
 	res = httptest.NewRecorder()
-	s.Handler().ServeHTTP(res, httptest.NewRequest(http.MethodPost, "/api/v1/tracking/start", strings.NewReader(`{"mode":"file","input":"`+upload.ID+`","profile":"general","minArea":6,"slowSpeed":10,"fastSpeed":40,"threshold":200}`)))
+	s.Handler().ServeHTTP(res, httptest.NewRequest(http.MethodPost, "/api/v1/tracking/start", strings.NewReader(`{"mode":"file","input":"`+upload.ID+`","profile":"general","trackingAreaPercent":75,"minArea":6,"slowSpeed":10,"fastSpeed":40,"threshold":200}`)))
 	if res.Code != 202 {
 		t.Fatal(res.Code, res.Body.String())
 	}
@@ -259,37 +308,9 @@ func TestTrackingFullVideoIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	input := filepath.Join(s.trackingRoot(), "input.mp4")
-	cmd := exec.Command("ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=10", "-frames:v", "30", "-c:v", "mpeg4", input)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("create video: %v: %s", err, out)
-	}
+	writeTrackingTestVideo(t, "ffmpeg", input, true)
+	runTrackingFile(t, s, `{"mode":"file","input":"input.mp4","profile":"general","fullVideo":true}`)
 	res := httptest.NewRecorder()
-	s.Handler().ServeHTTP(res, httptest.NewRequest(http.MethodPost, "/api/v1/tracking/start", strings.NewReader(`{"mode":"file","input":"input.mp4","profile":"general","fullVideo":true}`)))
-	if res.Code != 202 {
-		t.Fatal(res.Code, res.Body.String())
-	}
-	var job struct {
-		ID string `json:"id"`
-	}
-	if err := json.Unmarshal(res.Body.Bytes(), &job); err != nil {
-		t.Fatal(err)
-	}
-	deadline := time.Now().Add(30 * time.Second)
-	for time.Now().Before(deadline) {
-		state := s.jobs.Get(job.ID)
-		if state.State == "succeeded" {
-			break
-		}
-		if state.State == "failed" || state.State == "cancelled" {
-			t.Fatalf("tracking: %+v", state)
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if state := s.jobs.Get(job.ID); state.State != "succeeded" {
-		s.jobs.Cancel(job.ID)
-		t.Fatalf("tracking did not finish: %+v", state)
-	}
-	res = httptest.NewRecorder()
 	s.Handler().ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/api/v1/tracking/events", nil))
 	var listing struct {
 		Items []struct {
@@ -330,4 +351,171 @@ func TestTrackingFullVideoIntegration(t *testing.T) {
 	if res.Code != http.StatusPartialContent || res.Body.Len() != 32 {
 		t.Fatalf("video range request: %d %d", res.Code, res.Body.Len())
 	}
+}
+
+func TestTrackingFullVideoIntegrationNoMotion(t *testing.T) {
+	worker := os.Getenv("TRACKFLIGHTS_INTEGRATION_WORKER")
+	if worker == "" {
+		t.Skip("set TRACKFLIGHTS_INTEGRATION_WORKER to run the OpenCV integration test")
+	}
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg is required to generate the test input")
+	}
+	for _, test := range []struct {
+		name   string
+		moving bool
+		body   string
+	}{
+		{"with full export", false, `{"mode":"file","input":"input.mp4","profile":"general","fullVideo":true}`},
+		{"without full export", false, `{"mode":"file","input":"input.mp4","profile":"rolling_ball","fullVideo":false}`},
+		{"with motion below the speed threshold", true, `{"mode":"file","input":"input.mp4","profile":"general","fullVideo":true,"slowSpeed":10000,"fastSpeed":10000}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := newTestServer(t)
+			t.Setenv("TRACKFLIGHTS_TRACKING_WORKER", worker)
+			if err := os.MkdirAll(s.trackingRoot(), 0750); err != nil {
+				t.Fatal(err)
+			}
+			writeTrackingTestVideo(t, ffmpeg, filepath.Join(s.trackingRoot(), "input.mp4"), test.moving)
+			t.Setenv("PATH", t.TempDir()) // The worker needs no ffmpeg executable for this result.
+			if message := runTrackingFile(t, s, test.body); message != "No moving objects tracked" {
+				t.Fatalf("unexpected completion message %q", message)
+			}
+
+			res := httptest.NewRecorder()
+			s.Handler().ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/api/v1/tracking/events", nil))
+			var listing struct {
+				Items []struct {
+					ID      string `json:"id"`
+					Summary struct {
+						Source       string `json:"source"`
+						Frames       int    `json:"frames"`
+						NoTracks     bool   `json:"no_tracks"`
+						TrackedVideo string `json:"tracked_video"`
+						ReviewFrames int    `json:"untracked_detection_frames"`
+					} `json:"summary"`
+				} `json:"items"`
+			}
+			if err := json.Unmarshal(res.Body.Bytes(), &listing); err != nil || len(listing.Items) != 1 {
+				t.Fatalf("expected one tracking result: %v: %s", err, res.Body.String())
+			}
+			item := listing.Items[0]
+			if item.Summary.Source != "input.mp4" || item.Summary.Frames != 30 || !item.Summary.NoTracks || item.Summary.TrackedVideo != "" {
+				t.Fatalf("unexpected result: %+v", item)
+			}
+			dir := filepath.Join(s.trackingEventsRoot(), item.ID)
+			files, err := os.ReadDir(dir)
+			if err != nil || len(files) == 0 || files[0].Name() != "event.json" {
+				t.Fatalf("missing result manifest: %v, %v", files, err)
+			}
+			if !test.moving {
+				if len(files) != 1 || item.Summary.ReviewFrames != 0 {
+					t.Fatalf("still video saved unexpected files: %v", files)
+				}
+				return
+			}
+			if len(files) != 2 || files[1].Name() != "untracked-detections.json" || item.Summary.ReviewFrames == 0 {
+				t.Fatalf("expected only the manifest and detection review: %v", files)
+			}
+			data, err := os.ReadFile(filepath.Join(dir, files[1].Name()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var review struct {
+				Width  int `json:"width"`
+				Height int `json:"height"`
+				Frames []struct {
+					SourceFrame int               `json:"source_frame"`
+					TimeMS      int               `json:"time_ms"`
+					Detections  []json.RawMessage `json:"detections"`
+				} `json:"frames"`
+			}
+			if err := json.Unmarshal(data, &review); err != nil || review.Width != 160 || review.Height != 120 || len(review.Frames) != item.Summary.ReviewFrames || len(review.Frames[0].Detections) == 0 {
+				t.Fatalf("invalid review data: %v: %s", err, data)
+			}
+			t.Setenv("PATH", filepath.Dir(ffmpeg))
+			res = httptest.NewRecorder()
+			route := fmt.Sprintf("/api/v1/tracking/events/%s/review-frame?time_ms=%d", item.ID, review.Frames[0].TimeMS)
+			s.Handler().ServeHTTP(res, httptest.NewRequest(http.MethodGet, route, nil))
+			if res.Code != http.StatusOK || res.Header().Get("Content-Type") != "image/jpeg" {
+				t.Fatalf("review image: %d %q", res.Code, res.Body.String())
+			}
+			image, err := jpeg.Decode(res.Body)
+			if err != nil || image.Bounds().Dx() != 160 || image.Bounds().Dy() != 120 {
+				t.Fatalf("invalid review image: %v", err)
+			}
+			// The square moves three pixels each frame. Both inside edges
+			// should be bright only at the requested frame position.
+			left := 10 + 3*(review.Frames[0].SourceFrame-1)
+			for _, x := range []int{left + 1, left + 18} {
+				r, _, _, _ := image.At(x, 50).RGBA()
+				if r < 40000 {
+					t.Fatalf("review image does not show the square at frame %d", review.Frames[0].SourceFrame)
+				}
+			}
+			res = httptest.NewRecorder()
+			cropRoute := fmt.Sprintf("%s&crop=%d,35,29,31", route, left-3)
+			s.Handler().ServeHTTP(res, httptest.NewRequest(http.MethodGet, cropRoute, nil))
+			if res.Code != http.StatusOK || res.Header().Get("Content-Type") != "image/png" {
+				t.Fatalf("review crop: %d %q", res.Code, res.Body.String())
+			}
+			crop, err := png.Decode(res.Body)
+			if err != nil || crop.Bounds().Dx() != 29 || crop.Bounds().Dy() != 31 {
+				t.Fatalf("invalid review crop: %v", err)
+			}
+			for _, x := range []int{4, 21} {
+				r, _, _, _ := crop.At(x, 15).RGBA()
+				if r < 40000 {
+					t.Fatalf("review crop does not show the square at frame %d", review.Frames[0].SourceFrame)
+				}
+			}
+			res = httptest.NewRecorder()
+			s.Handler().ServeHTTP(res, httptest.NewRequest(http.MethodGet, route+"&crop=0,0,0,10", nil))
+			if res.Code != http.StatusBadRequest {
+				t.Fatalf("invalid review crop status: %d", res.Code)
+			}
+		})
+	}
+}
+
+func writeTrackingTestVideo(t *testing.T, ffmpeg, path string, moving bool) {
+	t.Helper()
+	args := []string{"-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", "color=black:s=160x120:r=10"}
+	if moving {
+		args = append(args, "-vf", "geq=lum='if(between(X,10+3*N,29+3*N)*between(Y,40,59),235,16)':cb=128:cr=128")
+	}
+	args = append(args, "-frames:v", "30", "-c:v", "mpeg4", path)
+	if out, err := exec.Command(ffmpeg, args...).CombinedOutput(); err != nil {
+		t.Fatalf("create video: %v: %s", err, out)
+	}
+}
+
+func runTrackingFile(t *testing.T, s *Server, body string) string {
+	t.Helper()
+	res := httptest.NewRecorder()
+	s.Handler().ServeHTTP(res, httptest.NewRequest(http.MethodPost, "/api/v1/tracking/start", strings.NewReader(body)))
+	if res.Code != http.StatusAccepted {
+		t.Fatal(res.Code, res.Body.String())
+	}
+	var job struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &job); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		state := s.jobs.Get(job.ID)
+		switch state.State {
+		case "succeeded":
+			return state.Message
+		case "failed", "cancelled":
+			t.Fatalf("tracking: %+v", state)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	s.jobs.Cancel(job.ID)
+	t.Fatalf("tracking did not finish: %+v", s.jobs.Get(job.ID))
+	return ""
 }

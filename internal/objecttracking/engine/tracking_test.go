@@ -31,6 +31,27 @@ func TestDefaultGeneralTrackingSettingsAreHardened(t *testing.T) {
 	}
 }
 
+func TestTrackingROICoversFullFrameByDefault(t *testing.T) {
+	for _, profile := range []string{trackingProfileGeneral, trackingProfileBall} {
+		settings := DefaultTrackingSettingsForProfile(profile)
+		if got, want := trackingROIForSize(160, 120, settings), image.Rect(0, 0, 160, 120); got != want {
+			t.Errorf("%s default ROI = %v, want %v", profile, got, want)
+		}
+	}
+}
+
+func TestTrackingROICentersRestrictedArea(t *testing.T) {
+	settings := DefaultTrackingSettings()
+	settings.TrackingROIHeightFrac = 0.75
+	if got, want := trackingROIForSize(160, 120, settings), image.Rect(0, 15, 160, 105); got != want {
+		t.Errorf("ROI = %v, want %v", got, want)
+	}
+	settings.TrackingROIHeightFrac = 0.01
+	if got, want := trackingROIForSize(40, 30, settings), image.Rect(0, 14, 40, 15); got != want {
+		t.Errorf("small ROI = %v, want %v", got, want)
+	}
+}
+
 func TestClassifyTrackRejectsJitterWithoutMeaningfulTravel(t *testing.T) {
 	settings := DefaultTrackingSettings()
 	track := &Track{

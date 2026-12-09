@@ -73,7 +73,7 @@ build-tracking: ## Build the optional OpenCV object tracking worker.
 	PKG_CONFIG_LIBDIR="$(OPENCV_PKG_CONFIG_LIBDIR)" CGO_ENABLED=1 GOCACHE="$(GOCACHE)" $(GO) build -tags opencv -o "$(BIN_DIR)/tracking-worker" ./cmd/tracking-worker
 
 test-tracking: build-tracking ## Run the migrated OpenCV tracking and worker integration tests.
-	PKG_CONFIG_LIBDIR="$(OPENCV_PKG_CONFIG_LIBDIR)" CGO_ENABLED=1 GOCACHE="$(GOCACHE)" $(GO) test -tags opencv ./internal/objecttracking/engine
+	PKG_CONFIG_LIBDIR="$(OPENCV_PKG_CONFIG_LIBDIR)" CGO_ENABLED=1 GOCACHE="$(GOCACHE)" $(GO) test -tags opencv ./internal/objecttracking/engine ./cmd/tracking-worker
 	TRACKFLIGHTS_INTEGRATION_WORKER="$(BIN_DIR)/tracking-worker" GOCACHE="$(GOCACHE)" $(GO) test ./internal/api -run 'TestTracking(OpenCV|FullVideo)Integration' -count=1
 
 run-tracking: frontend-build build-tracking ## Build the tracking worker and run the web app.

@@ -27,19 +27,21 @@ import (
 )
 
 type trackingOptions struct {
-	MinArea   *float64 `json:"minArea"`
-	SlowSpeed *float64 `json:"slowSpeed"`
-	FastSpeed *float64 `json:"fastSpeed"`
-	Threshold *float64 `json:"threshold"`
+	MinArea             *float64 `json:"minArea"`
+	SlowSpeed           *float64 `json:"slowSpeed"`
+	FastSpeed           *float64 `json:"fastSpeed"`
+	Threshold           *float64 `json:"threshold"`
+	TrackingAreaPercent *float64 `json:"trackingAreaPercent"`
 }
 type trackingState struct {
-	mu      sync.Mutex
-	namesMu sync.Mutex
-	videoMu sync.Mutex
-	relayMu sync.Mutex
-	jobID   string
-	preview []byte
-	frame   map[string]any
+	mu                sync.Mutex
+	namesMu           sync.Mutex
+	savedDetectionsMu sync.Mutex
+	videoMu           sync.Mutex
+	relayMu           sync.Mutex
+	jobID             string
+	preview           []byte
+	frame             map[string]any
 }
 
 func (s *Server) trackingRoot() string { return filepath.Join(s.dataRoot, "tracking-input") }
@@ -83,6 +85,11 @@ func (s *Server) trackingInputs(w http.ResponseWriter, r *http.Request) {
 
 var safeVideoName = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
 
+const (
+	maxTrackingVideoBytes = 10 << 30 // Excludes multipart framing.
+	trackingVideoTooLarge = "video upload exceeds the 10 GiB limit"
+)
+
 func isVideo(name string) bool {
 	switch strings.ToLower(filepath.Ext(name)) {
 	case ".mp4", ".avi", ".mov", ".mkv":
@@ -91,48 +98,89 @@ func isVideo(name string) bool {
 	return false
 }
 func (s *Server) trackingUpload(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, 512<<20)
-	if err := r.ParseMultipartForm(16 << 20); err != nil {
-		http.Error(w, "invalid or oversized upload", 400)
+	const maxRequestBytes = maxTrackingVideoBytes + (1 << 20)
+	if r.ContentLength > maxRequestBytes {
+		http.Error(w, trackingVideoTooLarge, http.StatusRequestEntityTooLarge)
 		return
 	}
-	defer r.MultipartForm.RemoveAll()
-	src, header, err := r.FormFile("video")
-	if err != nil || !isVideo(header.Filename) {
-		http.Error(w, "select an MP4, AVI, MOV or MKV file", 400)
-		return
-	}
-	defer src.Close()
-	if err = os.MkdirAll(s.trackingRoot(), 0750); err != nil {
-		http.Error(w, "cannot store video", 500)
-		return
-	}
-	tmp, err := os.CreateTemp(s.trackingRoot(), ".upload-*")
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBytes)
+	reader, err := r.MultipartReader()
 	if err != nil {
-		http.Error(w, "cannot store video", 500)
+		http.Error(w, "invalid video upload", http.StatusBadRequest)
 		return
 	}
-	defer os.Remove(tmp.Name())
-	_, err = io.Copy(tmp, src)
-	if closeErr := tmp.Close(); err == nil {
-		err = closeErr
+
+	var filename, tempPath string
+	for {
+		part, err := reader.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			trackingUploadReadError(w, err)
+			return
+		}
+		if tempPath != "" || part.FormName() != "video" || part.FileName() == "" {
+			continue
+		}
+		filename = part.FileName()
+		if !isVideo(filename) {
+			http.Error(w, "select an MP4, AVI, MOV or MKV file", http.StatusBadRequest)
+			return
+		}
+		if err := os.MkdirAll(s.trackingRoot(), 0750); err != nil {
+			http.Error(w, "cannot store video", http.StatusInternalServerError)
+			return
+		}
+		tmp, err := os.CreateTemp(s.trackingRoot(), ".upload-*")
+		if err != nil {
+			http.Error(w, "cannot store video", http.StatusInternalServerError)
+			return
+		}
+		tempPath = tmp.Name()
+		defer os.Remove(tempPath)
+		written, copyErr := io.Copy(tmp, io.LimitReader(part, maxTrackingVideoBytes+1))
+		closeErr := tmp.Close()
+		if written > maxTrackingVideoBytes {
+			http.Error(w, trackingVideoTooLarge, http.StatusRequestEntityTooLarge)
+			return
+		}
+		var fileErr *os.PathError
+		if closeErr != nil || errors.As(copyErr, &fileErr) {
+			http.Error(w, "cannot store video", http.StatusInternalServerError)
+			return
+		}
+		if copyErr != nil {
+			trackingUploadReadError(w, copyErr)
+			return
+		}
 	}
-	if err != nil {
-		http.Error(w, "upload failed", 500)
+	if tempPath == "" {
+		http.Error(w, "select an MP4, AVI, MOV or MKV file", http.StatusBadRequest)
 		return
 	}
-	base := filepath.Base(strings.ReplaceAll(header.Filename, `\`, "/"))
+	base := filepath.Base(strings.ReplaceAll(filename, `\`, "/"))
 	base = safeVideoName.ReplaceAllString(base, "_")
 	if len(base) > 100 {
-		base = base[:100] + strings.ToLower(filepath.Ext(header.Filename))
+		base = base[:100] + strings.ToLower(filepath.Ext(filename))
 	}
-	name := strings.TrimPrefix(filepath.Base(tmp.Name()), ".") + "-" + base
-	if err = os.Rename(tmp.Name(), filepath.Join(s.trackingRoot(), name)); err != nil {
-		http.Error(w, "cannot store video", 500)
+	name := strings.TrimPrefix(filepath.Base(tempPath), ".") + "-" + base
+	if err := os.Rename(tempPath, filepath.Join(s.trackingRoot(), name)); err != nil {
+		http.Error(w, "cannot store video", http.StatusInternalServerError)
 		return
 	}
 	writeJSON(w, 201, map[string]string{"id": name, "name": name})
 }
+
+func trackingUploadReadError(w http.ResponseWriter, err error) {
+	var limitErr *http.MaxBytesError
+	if errors.As(err, &limitErr) {
+		http.Error(w, trackingVideoTooLarge, http.StatusRequestEntityTooLarge)
+		return
+	}
+	http.Error(w, "invalid or incomplete video upload", http.StatusBadRequest)
+}
+
 func (s *Server) trackingStart(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Mode      string `json:"mode"`
@@ -171,6 +219,10 @@ func (s *Server) trackingStart(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Threshold != nil && (*req.Threshold < 0 || *req.Threshold > 255) {
 		http.Error(w, "foreground threshold must be between 0 and 255", 400)
+		return
+	}
+	if req.TrackingAreaPercent != nil && (*req.TrackingAreaPercent < 1 || *req.TrackingAreaPercent > 100) {
+		http.Error(w, "tracking area must be between 1 and 100 percent", 400)
 		return
 	}
 	input := req.Input
@@ -243,7 +295,13 @@ func (s *Server) runTracking(ctx context.Context, worker, mode, input, profile s
 	for _, option := range []struct {
 		name  string
 		value *float64
-	}{{"-min-area", options.MinArea}, {"-slow-speed", options.SlowSpeed}, {"-fast-speed", options.FastSpeed}, {"-threshold", options.Threshold}} {
+	}{
+		{"-min-area", options.MinArea},
+		{"-slow-speed", options.SlowSpeed},
+		{"-fast-speed", options.FastSpeed},
+		{"-threshold", options.Threshold},
+		{"-tracking-area-percent", options.TrackingAreaPercent},
+	} {
 		if option.value != nil {
 			args = append(args, option.name, strconv.FormatFloat(*option.value, 'g', -1, 64))
 		}
@@ -275,6 +333,7 @@ func (s *Server) runTracking(ctx context.Context, worker, mode, input, profile s
 	scanner.Buffer(make([]byte, 4096), 4<<20)
 	var eventIDs []string
 	sessionID := ""
+	noTracks := false
 	for scanner.Scan() {
 		var data map[string]any
 		if json.Unmarshal(scanner.Bytes(), &data) != nil {
@@ -308,6 +367,7 @@ func (s *Server) runTracking(ctx context.Context, worker, mode, input, profile s
 						eventIDs = append(eventIDs, id)
 					} else {
 						sessionID = id
+						noTracks, _ = data["no_tracks"].(bool)
 					}
 				}
 			}
@@ -339,6 +399,9 @@ func (s *Server) runTracking(ctx context.Context, worker, mode, input, profile s
 			return fmt.Errorf("tracking completed, but Nostr publication failed: %w", err)
 		}
 		progress(1, "Tracking results published to Nostr")
+	}
+	if noTracks {
+		progress(1, "No moving objects tracked")
 	}
 	return nil
 }
@@ -441,7 +504,7 @@ func (s *Server) trackingEventFiles(w http.ResponseWriter, r *http.Request) {
 	defer root.Close()
 	items := []string{}
 	priority := map[string]bool{}
-	for _, name := range []string{"event.json", "tracking.json", "tracked.mp4", "tracked.avi", "track_names.json"} {
+	for _, name := range []string{"event.json", "tracking.json", "untracked-detections.json", "saved-detections.json", "tracked.mp4", "tracked.avi", "track_names.json"} {
 		f, err := root.Open(filepath.Join(relativeID, name))
 		if err != nil {
 			continue

@@ -63,7 +63,7 @@ func DefaultTrackingSettingsForProfile(profile string) TrackingSettings {
 			RawSegmentOverlap:     1 * time.Second,
 			MOG2History:           300,
 			MOG2VarThreshold:      12.0,
-			TrackingROIHeightFrac: 0.90,
+			TrackingROIHeightFrac: 1,
 		}
 	default:
 		return TrackingSettings{
@@ -82,7 +82,7 @@ func DefaultTrackingSettingsForProfile(profile string) TrackingSettings {
 			RawSegmentOverlap:     1 * time.Second,
 			MOG2History:           500,
 			MOG2VarThreshold:      24.0,
-			TrackingROIHeightFrac: 0.90,
+			TrackingROIHeightFrac: 1,
 		}
 	}
 }
@@ -204,6 +204,15 @@ type Detection struct {
 	Rect   image.Rectangle
 	Center image.Point
 	Area   float64
+}
+
+// DetectionObservation records a fresh detection and its provisional track ID.
+type DetectionObservation struct {
+	ID     int `json:"id"`
+	X      int `json:"x"`
+	Y      int `json:"y"`
+	Width  int `json:"width"`
+	Height int `json:"height"`
 }
 
 // Track is the in-memory state for one object candidate as it moves across

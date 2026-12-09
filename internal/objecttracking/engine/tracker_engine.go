@@ -110,6 +110,7 @@ func (u *FrameUpdate) Close() {
 type TrackerHooks struct {
 	OnReady      func(TrackerReady) error
 	OnFrame      func(*FrameUpdate) error
+	OnDetections func(FrameMetadata, []DetectionObservation) error
 	OnEventStart func(string) error
 	OnEventSaved func(string) error
 }
@@ -313,10 +314,11 @@ func (e *TrackerEngine) Run() (runErr error) {
 			// of its motion blur. Consecutive-frame differencing is a better fit for
 			// the stationary DWARF camera: it preserves every moving edge and does
 			// not depend on the background model's learning state.
-			if !hasPreviousFrame {
-				continue
+			if hasPreviousFrame {
+				temporalMask.CopyTo(&cleanMask)
+			} else {
+				gocv.Threshold(blurred, &cleanMask, 255, 255, gocv.ThresholdBinary)
 			}
-			temporalMask.CopyTo(&cleanMask)
 		} else {
 			background.Apply(blurred, &mask)
 			gocv.Threshold(mask, &cleanMask, float32(settings.ForegroundThreshold), 255, gocv.ThresholdBinary)
@@ -400,15 +402,42 @@ func (e *TrackerEngine) Run() (runErr error) {
 
 		meta := makeFrameMetadata(sourceFrame, firstFrameTime, now, tracks, settings)
 		meta.MeanLuma = gray.Mean().Val1
+		if e.Hooks.OnDetections != nil {
+			var observations []DetectionObservation
+			for _, track := range tracks {
+				if track.Missed == 0 {
+					box := track.Rect
+					observations = append(observations, DetectionObservation{track.ID, box.Min.X, box.Min.Y, box.Dx(), box.Dy()})
+				}
+			}
+			reviewFrame := meta
+			if len(observations) > 0 && e.Config.InputLabel == "video file" {
+				// Use the decoder's presentation time when available so review
+				// also seeks correctly in variable-frame-rate recordings.
+				if ms := capture.Get(gocv.VideoCapturePosMsec); ms > 0 && isFiniteFloat(ms) {
+					reviewFrame.TimeMS = int64(ms)
+				}
+			}
+			if err := e.Hooks.OnDetections(reviewFrame, observations); err != nil {
+				return err
+			}
+		}
 		if e.Config.FullVideoPath != "" {
-			if fullVideoWriter == nil {
+			if fullVideoMetadata == nil {
+				fullVideoMetadata = &EventRecorder{Directory: filepath.Dir(e.Config.FullVideoPath), StartedAt: firstFrameTime, FPS: fps, Width: frame.Cols(), Height: frame.Rows(), EventID: filepath.Base(filepath.Dir(e.Config.FullVideoPath)), Settings: settings, Capture: e.Config.Capture}
+				if err = fullVideoMetadata.openTrackingStream(); err != nil {
+					return err
+				}
+			}
+			if fullVideoWriter == nil && len(meta.Tracks) > 0 {
 				fullVideoWriter, err = openEventVideoWriter(e.Config.FullVideoPath, fps, frame.Cols(), frame.Rows(), true)
 				if err != nil {
 					return fmt.Errorf("create full tracked video: %w", err)
 				}
-				fullVideoMetadata = &EventRecorder{Directory: filepath.Dir(e.Config.FullVideoPath), StartedAt: firstFrameTime, FPS: fps, Width: frame.Cols(), Height: frame.Rows(), EventID: filepath.Base(filepath.Dir(e.Config.FullVideoPath)), Settings: settings, Capture: e.Config.Capture}
-				if err = fullVideoMetadata.openTrackingStream(); err != nil {
-					return err
+				if previousFrames := fullVideoMetadata.TrackingFrameCount; previousFrames > 0 {
+					if err := e.writeUntrackedPrefix(fullVideoWriter, sourceFrame-previousFrames, sourceFrame, settings); err != nil {
+						return fmt.Errorf("write beginning of full tracked video: %w", err)
+					}
 				}
 			}
 			if err = fullVideoMetadata.appendTrackingFrame(meta); err != nil {
@@ -419,12 +448,14 @@ func (e *TrackerEngine) Run() (runErr error) {
 					return err
 				}
 			}
-			overlay := frame.Clone()
-			drawMetadataOverlay(&overlay, meta.Tracks, settings)
-			err = fullVideoWriter.Write(overlay)
-			overlay.Close()
-			if err != nil {
-				return fmt.Errorf("write full tracked video: %w", err)
+			if fullVideoWriter != nil {
+				overlay := frame.Clone()
+				drawMetadataOverlay(&overlay, meta.Tracks, settings)
+				err = fullVideoWriter.Write(overlay)
+				overlay.Close()
+				if err != nil {
+					return fmt.Errorf("write full tracked video: %w", err)
+				}
 			}
 		}
 		interesting := hasFreshInterestingTracks(tracks, settings)
@@ -536,6 +567,33 @@ func (e *TrackerEngine) Run() (runErr error) {
 		}
 	}
 
+	return nil
+}
+
+// Replay frames before the first track so the full export starts at the same
+// point as its metadata, without encoding any video for an empty session.
+func (e *TrackerEngine) writeUntrackedPrefix(writer *gocv.VideoWriter, firstFrame, endFrame int, settings TrackingSettings) error {
+	capture, _, err := e.openCapture()
+	if err != nil {
+		return err
+	}
+	defer capture.Close()
+	frame := gocv.NewMat()
+	defer frame.Close()
+	for sourceFrame := 1; sourceFrame < endFrame; sourceFrame++ {
+		if e.stopped() {
+			return ErrStopTracking
+		}
+		if !capture.Read(&frame) || frame.Empty() {
+			return fmt.Errorf("decode source frame %d", sourceFrame)
+		}
+		if sourceFrame >= firstFrame {
+			drawMetadataOverlay(&frame, nil, settings)
+			if err := writer.Write(frame); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 

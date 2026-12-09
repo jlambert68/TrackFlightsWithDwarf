@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -295,6 +296,80 @@ func (s *Server) trackingOriginalVideo(w http.ResponseWriter, r *http.Request) {
 		root.Close()
 	}
 	s.serveTrackingVideo(w, r, input, sourceKey, fps, segment)
+}
+
+// Decode one original frame for detection review without creating a video.
+func (s *Server) trackingReviewFrame(w http.ResponseWriter, r *http.Request) {
+	query := r.URL.Query()
+	timeMS, err := strconv.ParseInt(query.Get("time_ms"), 10, 64)
+	if err != nil || timeMS < 0 {
+		http.Error(w, "invalid frame timestamp", http.StatusBadRequest)
+		return
+	}
+	filter := "scale=w='min(1600,iw)':h='min(1200,ih)':force_original_aspect_ratio=decrease"
+	imageArgs := []string{"-q:v", "3", "-c:v", "mjpeg"}
+	contentType := "image/jpeg"
+	if query.Has("crop") {
+		values := strings.Split(query.Get("crop"), ",")
+		if len(values) != 4 {
+			http.Error(w, "invalid frame crop", http.StatusBadRequest)
+			return
+		}
+		var bounds [4]int64
+		for i, value := range values {
+			number, err := strconv.ParseInt(value, 10, 31)
+			if err != nil || number < 0 || (i >= 2 && number == 0) {
+				http.Error(w, "invalid frame crop", http.StatusBadRequest)
+				return
+			}
+			bounds[i] = number
+		}
+		filter = fmt.Sprintf("crop=%d:%d:%d:%d:exact=1,%s", bounds[2], bounds[3], bounds[0], bounds[1], filter)
+		imageArgs = []string{"-c:v", "png", "-threads", "1"}
+		contentType = "image/png"
+	}
+	input, _, segment, err := s.openTrackingOriginal(r.PathValue("id"))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer input.Close()
+	if segment.frames != 0 {
+		http.NotFound(w, r)
+		return
+	}
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		http.Error(w, "FFmpeg is required to show review frames", http.StatusServiceUnavailable)
+		return
+	}
+	image, err := readTrackingStill(r.Context(), ffmpeg, input, timeMS, filter, imageArgs)
+	if err != nil {
+		http.Error(w, "could not read the original frame", http.StatusUnprocessableEntity)
+		return
+	}
+	w.Header().Set("Content-Type", contentType)
+	_, _ = w.Write(image)
+}
+
+func readTrackingStill(ctx context.Context, ffmpeg string, input *os.File, timeMS int64, filter string, imageArgs []string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	timestamp := fmt.Sprintf("%d.%03d", timeMS/1000, timeMS%1000)
+	args := []string{"-nostdin", "-loglevel", "error", "-ss", timestamp, "-i", "/proc/self/fd/3",
+		"-map", "0:v:0", "-frames:v", "1"}
+	if filter != "" {
+		args = append(args, "-vf", filter)
+	}
+	args = append(args, imageArgs...)
+	args = append(args, "-f", "image2pipe", "pipe:1")
+	cmd := exec.CommandContext(ctx, ffmpeg, args...)
+	cmd.ExtraFiles = []*os.File{input}
+	data, err := cmd.Output()
+	if err == nil && len(data) == 0 {
+		err = io.ErrUnexpectedEOF
+	}
+	return data, err
 }
 
 func (s *Server) serveTrackingVideo(w http.ResponseWriter, r *http.Request, input *os.File, sourceKey string, fps float64, segment videoSegment) {

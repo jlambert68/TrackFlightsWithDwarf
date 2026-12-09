@@ -14,11 +14,7 @@ func trackingROIForSize(width, height int, settings TrackingSettings) image.Rect
 		return image.Rectangle{}
 	}
 
-	roiHeight := int(float64(height) * settings.TrackingROIHeightFrac)
-	if roiHeight <= 0 || roiHeight >= height {
-		return image.Rect(0, 0, width, height)
-	}
-
+	roiHeight := min(height, max(1, int(float64(height)*settings.TrackingROIHeightFrac)))
 	marginY := (height - roiHeight) / 2
 	return image.Rect(0, marginY, width, marginY+roiHeight)
 }

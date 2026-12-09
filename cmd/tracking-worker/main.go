@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -31,6 +32,7 @@ func main() {
 	slowSpeed := flag.Float64("slow-speed", -1, "minimum slow track speed")
 	fastSpeed := flag.Float64("fast-speed", -1, "minimum fast track speed")
 	threshold := flag.Float64("threshold", -1, "foreground threshold")
+	trackingAreaPercent := flag.Float64("tracking-area-percent", 100, "percentage of frame height to track (1–100), centered vertically")
 	profile := flag.String("profile", "general", "general or rolling_ball")
 	flag.Parse()
 	if *input == "" || *output == "" || (*mode != "file" && *mode != "live") || (*profile != "general" && *profile != "rolling_ball") {
@@ -41,11 +43,9 @@ func main() {
 		fmt.Fprintln(os.Stderr, "full video export requires a recorded video")
 		os.Exit(2)
 	}
-	if *fullVideo {
-		if _, err := exec.LookPath("ffmpeg"); err != nil {
-			fmt.Fprintln(os.Stderr, "full video export requires ffmpeg")
-			os.Exit(1)
-		}
+	if !(*trackingAreaPercent >= 1 && *trackingAreaPercent <= 100) {
+		fmt.Fprintln(os.Stderr, "tracking area must be between 1 and 100 percent")
+		os.Exit(2)
 	}
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
@@ -67,16 +67,7 @@ func main() {
 		inputLabel = "video file"
 	}
 	settings := engine.DefaultTrackingSettingsForProfile(*profile)
-	var sessionDir, fullVideoPath string
-	if *fullVideo {
-		var err error
-		sessionDir, err = os.MkdirTemp(*output, "session-")
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-		fullVideoPath = filepath.Join(sessionDir, "tracked.avi")
-	}
+	settings.TrackingROIHeightFrac = *trackingAreaPercent / 100
 	if *minArea >= 0 {
 		settings.MinArea = *minArea
 	}
@@ -93,13 +84,40 @@ func main() {
 		fmt.Fprintln(os.Stderr, "invalid tracking thresholds")
 		os.Exit(2)
 	}
+	var sessionDir, fullVideoPath string
+	var review *detectionReview
+	if *mode == "file" {
+		if err := os.MkdirAll(*output, 0750); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		var err error
+		sessionDir, err = os.MkdirTemp(*output, "session-")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		review, err = openDetectionReview(sessionDir)
+		if err != nil {
+			os.RemoveAll(sessionDir)
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+	}
+	if *fullVideo {
+		fullVideoPath = filepath.Join(sessionDir, "tracked.avi")
+	}
 	frames := 0
+	foundTracks := false
+	var videoInfo engine.TrackerReady
 	tracker := engine.TrackerEngine{Config: engine.TrackerConfig{Input: *input, InputLabel: inputLabel, OutputDir: *output, FullVideoPath: fullVideoPath, RecordEvents: true, ExportOriginalVideo: *original, ExportMaskVideo: *mask, FallbackFPS: 30, PreviewFPS: 3, PreviewMaxWidth: 960, Settings: settings}, Stop: stopCh, Hooks: engine.TrackerHooks{
 		OnReady: func(info engine.TrackerReady) error {
+			videoInfo = info
 			return enc.Encode(map[string]any{"type": "ready", "width": info.Width, "height": info.Height, "fps": info.FPS, "totalFrames": info.TotalFrames})
 		},
 		OnFrame: func(u *engine.FrameUpdate) error {
 			frames = u.SourceFrame
+			foundTracks = foundTracks || len(u.Metadata.Tracks) > 0
 			if !u.HasDisplay() && time.Since(lastUpdate) < time.Second {
 				return nil
 			}
@@ -116,27 +134,68 @@ func main() {
 		},
 		OnEventSaved: func(dir string) error { return enc.Encode(map[string]any{"type": "event", "directory": dir}) },
 	}}
-	if err := tracker.Run(); err != nil {
+	if review != nil {
+		tracker.Hooks.OnDetections = review.observe
+	}
+	err := tracker.Run()
+	if review != nil {
+		if err == nil && frames == 0 {
+			err = errors.New("input video did not deliver any frames")
+		}
+		if err == nil {
+			var reviewFrames int
+			reviewFrames, err = review.finish(stopCh, sessionDir, videoInfo)
+			if err == nil {
+				err = finishFileSession(stopCh, sessionDir, fullVideoPath, filepath.Base(*input), frames, reviewFrames, foundTracks, enc)
+			}
+		}
+		review.close()
+	}
+	if err != nil {
 		if sessionDir != "" {
 			os.RemoveAll(sessionDir)
 		}
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	if sessionDir != "" {
-		if err := exportFullVideo(stopCh, sessionDir, fullVideoPath, filepath.Base(*input), frames, enc); err != nil {
-			os.RemoveAll(sessionDir)
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-		if err := enc.Encode(map[string]any{"type": "session", "directory": sessionDir}); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-	}
 }
 
-func exportFullVideo(stop <-chan struct{}, dir, input, source string, frames int, enc *json.Encoder) error {
+func finishFileSession(stop <-chan struct{}, dir, video, source string, frames, reviewFrames int, foundTracks bool, enc *json.Encoder) error {
+	select {
+	case <-stop:
+		return engine.ErrStopTracking
+	default:
+	}
+	summary := map[string]any{"type": "tracking_session", "source": source, "frames": frames, "created_at": time.Now().UTC()}
+	if reviewFrames > 0 {
+		summary["untracked_detection_frames"] = reviewFrames
+	}
+	if foundTracks && video != "" {
+		if err := exportFullVideo(stop, dir, video, enc); err != nil {
+			return err
+		}
+		summary["tracked_video"] = "tracked.mp4"
+	}
+	if !foundTracks {
+		if err := os.Remove(filepath.Join(dir, "tracking.json")); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if err := os.RemoveAll(filepath.Join(dir, "track_crops")); err != nil {
+			return err
+		}
+		summary["no_tracks"] = true
+	}
+	data, err := json.Marshal(summary)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "event.json"), data, 0640); err != nil {
+		return err
+	}
+	return enc.Encode(map[string]any{"type": "session", "directory": dir, "no_tracks": !foundTracks})
+}
+
+func exportFullVideo(stop <-chan struct{}, dir, input string, enc *json.Encoder) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() {
@@ -158,12 +217,5 @@ func exportFullVideo(stop <-chan struct{}, dir, input, source string, frames int
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := os.Remove(input); err != nil {
-		return err
-	}
-	data, err := json.Marshal(map[string]any{"type": "tracking_session", "source": source, "frames": frames, "tracked_video": "tracked.mp4", "created_at": time.Now().UTC()})
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(dir, "event.json"), data, 0640)
+	return os.Remove(input)
 }

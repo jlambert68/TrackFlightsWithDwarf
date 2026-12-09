@@ -389,16 +389,37 @@ binary if needed. Build the worker on the machine that runs object tracking;
 OpenCV worker.
 
 Open **Object tracking** to choose a recorded video, upload an MP4, AVI, MOV or
-MKV file (up to 512 MiB), or enter a live RTSP stream URL. Select the general
-or rolling-ball profile, optionally save the original and mask videos, and
-start tracking. Optional detection settings allow you to tune area, speed and
-foreground thresholds. The view shows an annotated preview, progress and event files;
+MKV file (up to 10 GiB), or enter a live RTSP stream URL. Files already on the
+server can be placed in `data/tracking-input` and selected in the **Video** list.
+Select the general or rolling-ball profile, optionally save the original and mask videos, and
+start tracking. Under **Detection settings**, **Tracking area** defaults to 100%
+of the frame. Lower it to track a vertically centered band across the full
+frame width. You can also tune minimum detection area, speed and foreground
+thresholds. The view shows an annotated preview, progress and event files;
 the stop button cancels the worker. Recorded events are stored in the configured
 `tracking.outputDir` beneath the data root by default.
 
 Open **Events** to browse recorded tracking events and their files. The same
 event list is also available in **Object tracking**, and refreshes while a
-session is running.
+session is running. If a recorded video yields no moving objects, it appears
+in the list with that result and no encoded video is created.
+Open a recorded video's **Review untracked detections** panel to step through
+source frames containing detections that never qualified as tracks. These runs
+include an `untracked-detections.json` file with frame numbers, timestamps,
+and detection boxes. The review can filter to detections seen in one or two
+frames. Clear **Show target boxes** to inspect the original image, or
+select a detection box to see a zoomed-in crop. Frame review uses
+FFmpeg to read stills and close-ups from the original recording.
+Use **Save object** in the close-up to remember that detection and the frame
+you selected. Add a name or note with **Save details**.
+**Saved objects only** brings those saved frames back into view.
+Select an entry in **Saved objects** to jump to its frame and open its
+close-up, name, and note. Use **Previous saved object** and
+**Next saved object** in the close-up to move through the list.
+**Export saved objects** downloads a ZIP with a PNG close-up and a manifest
+entry for each saved object. The manifest records its name, note, source frame,
+and time from the start of the recording. Choose **All targets** in the
+original-video overlay to see all tracked boxes together.
 
 After a tracking job completes successfully, the main app publishes a signed
 analysis note to `ws://127.0.0.1:7448` by default. As in the earlier tracker,

@@ -109,28 +109,30 @@ func (s *Server) trackingNames(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "cannot save name", 500)
 		return
 	}
-	var nonce [12]byte
-	if _, err = rand.Read(nonce[:]); err != nil {
-		http.Error(w, "cannot save name", 500)
-		return
-	}
-	tmp := ".track_names-" + hex.EncodeToString(nonce[:])
-	f, err = namesDir.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0640)
-	if err != nil {
-		http.Error(w, "cannot save name", 500)
-		return
-	}
-	defer namesDir.Remove(tmp)
-	_, err = f.Write(data)
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
-	if err == nil {
-		err = namesDir.Rename(tmp, nameFile)
-	}
-	if err != nil {
+	if err := writeTrackingJSON(namesDir, nameFile, data); err != nil {
 		http.Error(w, "cannot save name", 500)
 		return
 	}
 	writeJSON(w, 200, names)
+}
+
+func writeTrackingJSON(dir *os.Root, name string, data []byte) error {
+	var nonce [12]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return err
+	}
+	tmp := "." + name + "-" + hex.EncodeToString(nonce[:])
+	f, err := dir.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0640)
+	if err != nil {
+		return err
+	}
+	defer dir.Remove(tmp)
+	_, err = f.Write(data)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return dir.Rename(tmp, name)
 }

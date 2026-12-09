@@ -14,6 +14,7 @@ export function ObjectTracking() {
   const [url, setURL] = useState('rtsp://192.168.88.1/ch0/stream0')
   const [profile, setProfile] = useState('general')
   const [original, setOriginal] = useState(true), [mask, setMask] = useState(false), [fullVideo, setFullVideo] = useState(true)
+  const [trackingAreaPercent, setTrackingAreaPercent] = useState(100)
   const [minArea, setMinArea] = useState(''), [slowSpeed, setSlowSpeed] = useState(''), [fastSpeed, setFastSpeed] = useState(''), [threshold, setThreshold] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
@@ -62,7 +63,18 @@ export function ObjectTracking() {
     } catch (e) { setError(e instanceof Error ? e.message : 'Request failed'); return null } finally { setBusy(false) }
   }
   const start = async () => {
-    const response = await request('/api/v1/tracking/start', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({mode, input: mode === 'file' ? input : url, profile, original, mask, fullVideo: mode === 'file' && fullVideo, ...(minArea !== '' && {minArea: Number(minArea)}), ...(slowSpeed !== '' && {slowSpeed: Number(slowSpeed)}), ...(fastSpeed !== '' && {fastSpeed: Number(fastSpeed)}), ...(threshold !== '' && {threshold: Number(threshold)})})})
+    const response = await request('/api/v1/tracking/start', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        mode, input: mode === 'file' ? input : url, profile, original, mask, fullVideo: mode === 'file' && fullVideo,
+        trackingAreaPercent,
+        ...(minArea !== '' && {minArea: Number(minArea)}),
+        ...(slowSpeed !== '' && {slowSpeed: Number(slowSpeed)}),
+        ...(fastSpeed !== '' && {fastSpeed: Number(fastSpeed)}),
+        ...(threshold !== '' && {threshold: Number(threshold)}),
+      }),
+    })
     if (response) { const job: Job = await response.json(); setStatus(current => current ? {...current, job, hasPreview: false, frame: undefined} : current) }
   }
   const upload = async (file?: File) => {
@@ -79,7 +91,21 @@ export function ObjectTracking() {
       {mode === 'file' && <label className="tracking-checkbox"><input type="checkbox" checked={fullVideo} disabled={active} onChange={e => setFullVideo(e.target.checked)}/> Save full tracked video (MP4)</label>}<label className="tracking-checkbox"><input type="checkbox" checked={original} disabled={active} onChange={e => setOriginal(e.target.checked)}/> Save original video</label><label className="tracking-checkbox"><input type="checkbox" checked={mask} disabled={active} onChange={e => setMask(e.target.checked)}/> Save motion mask</label>
       {!active ? <button onClick={() => void start()} disabled={busy || !status?.workerAvailable || (mode === 'file' ? !input : !url)}>Start tracking</button> : <button onClick={() => void request(`/api/v1/jobs/${encodeURIComponent(status?.job.id ?? '')}/cancel`, {method: 'POST'})} disabled={busy}>Stop tracking</button>}
     </div>
-    <details className="tracking-tuning"><summary>Detection settings</summary><div><label>Minimum area (px²)<input type="number" min="0" step="any" placeholder="Profile default" value={minArea} disabled={active} onChange={e => setMinArea(e.target.value)}/></label><label>Slow speed (px/s)<input type="number" min="0" step="any" placeholder="Profile default" value={slowSpeed} disabled={active} onChange={e => setSlowSpeed(e.target.value)}/></label><label>Fast speed (px/s)<input type="number" min="0" step="any" placeholder="Profile default" value={fastSpeed} disabled={active} onChange={e => setFastSpeed(e.target.value)}/></label><label>Foreground threshold (0–255)<input type="number" min="0" max="255" step="any" placeholder="Profile default" value={threshold} disabled={active} onChange={e => setThreshold(e.target.value)}/></label></div><small>Leave a field empty to use the selected profile’s default.</small></details>
+    <details className="tracking-tuning">
+      <summary>Detection settings</summary>
+      <div>
+        <label>
+          <span>Tracking area <span aria-hidden="true">· {trackingAreaPercent}%</span></span>
+          <input type="range" min="1" max="100" value={trackingAreaPercent} disabled={active} aria-valuetext={`${trackingAreaPercent}% of frame height`} aria-describedby="tracking-area-description" onChange={e => setTrackingAreaPercent(e.target.valueAsNumber)}/>
+          <small id="tracking-area-description">Height of the centered, full-width band.</small>
+        </label>
+        <label>Minimum area (px²)<input type="number" min="0" step="any" placeholder="Profile default" value={minArea} disabled={active} onChange={e => setMinArea(e.target.value)}/></label>
+        <label>Slow speed (px/s)<input type="number" min="0" step="any" placeholder="Profile default" value={slowSpeed} disabled={active} onChange={e => setSlowSpeed(e.target.value)}/></label>
+        <label>Fast speed (px/s)<input type="number" min="0" step="any" placeholder="Profile default" value={fastSpeed} disabled={active} onChange={e => setFastSpeed(e.target.value)}/></label>
+        <label>Foreground threshold (0–255)<input type="number" min="0" max="255" step="any" placeholder="Profile default" value={threshold} disabled={active} onChange={e => setThreshold(e.target.value)}/></label>
+      </div>
+      <small>Leave a field empty to use the selected profile’s default.</small>
+    </details>
     {status && !status.workerAvailable && <p className="error">Tracking worker unavailable. Install the OpenCV prerequisites and run <code>make build-tracking</code>.</p>}
     {error && <p className="error" role="alert">{error}</p>}
     {status?.job.error && <p className="error" role="alert">{status.job.error}</p>}
