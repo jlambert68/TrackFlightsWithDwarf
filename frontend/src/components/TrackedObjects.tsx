@@ -54,9 +54,11 @@ export function TrackedObjects({eventID, files, fileURL, trackedURL, originalURL
       entries.push({frame: frame.source_frame, time: frame.time_ms, track})
       byID.set(track.id, entries)
     }
-    for (const file of files) {
-      const match = /^track_crops\/object_(\d+)\//.exec(file)
-      if (match && !byID.has(Number(match[1]))) byID.set(Number(match[1]), [])
+    if (frames.length === 0) {
+      for (const file of files) {
+        const match = /^track_crops\/object_(\d+)\//.exec(file)
+        if (match) byID.set(Number(match[1]), [])
+      }
     }
     return byID
   }, [frames, files])
@@ -68,8 +70,11 @@ export function TrackedObjects({eventID, files, fileURL, trackedURL, originalURL
     if (positionedSelection.current === selection) return
     positionedSelection.current = selection
     const target = selectionSeekTime(frames, selected, videoTimeRef.current)
-    if (target !== undefined) videoPlayer.current?.seek(target)
-  }, [eventID, selected, hasVideo, videoReady, observations, frames])
+    if (target !== undefined) {
+      videoPlayer.current?.pause()
+      videoPlayer.current?.seek(target + 0.5 / fps)
+    }
+  }, [eventID, selected, hasVideo, videoReady, observations, frames, fps])
   useEffect(() => {
     setCropFiles([])
     if (selected === null) return
@@ -109,7 +114,7 @@ export function TrackedObjects({eventID, files, fileURL, trackedURL, originalURL
       setNames(await r.json()); setMessage('Name saved')
     } catch (e) { setMessage(e instanceof Error ? e.message : 'Could not save object name') }
   }
-  return <section className="tracked-objects">{hasVideo && <TrackingVideo ref={videoPlayer} key={eventID} trackedURL={trackedURL} originalURL={originalURL} trackedNeedsConversion={trackedNeedsConversion} showTargetBoxes={showTargetBoxes} frames={frames} selected={selected} name={selected === null ? '' : names[String(selected)] ?? ''} sourceWidth={sourceSize.width} sourceHeight={sourceSize.height} objectOptions={[...objects.keys()].sort((a, b) => a - b).map(id => ({id, name: names[String(id)] ?? ''}))} onSelectObject={setSelected} onTimeChange={setVideoTime} onPlayingChange={setVideoPlaying} onDurationChange={setVideoDuration} onReadyChange={setVideoReady}/>}<h3>Tracked objects</h3>
+  return <section className="tracked-objects">{hasVideo && <TrackingVideo ref={videoPlayer} key={eventID} trackedURL={trackedURL} originalURL={originalURL} trackedNeedsConversion={trackedNeedsConversion} showTargetBoxes={showTargetBoxes} frames={frames} fps={fps} selected={selected} name={selected === null ? '' : names[String(selected)] ?? ''} sourceWidth={sourceSize.width} sourceHeight={sourceSize.height} objectOptions={[...objects.keys()].sort((a, b) => a - b).map(id => ({id, name: names[String(id)] ?? ''}))} onSelectObject={setSelected} onTimeChange={setVideoTime} onPlayingChange={setVideoPlaying} onDurationChange={setVideoDuration} onReadyChange={setVideoReady}/>}<h3>Tracked objects</h3>
     {objects.size === 0 ? <p className="muted">No object tracking data is available for this event.</p> : <>
       <label>Object <select value={selected ?? ''} onChange={e => setSelected(e.target.value ? Number(e.target.value) : null)}><option value="">Select an object</option>{[...objects.keys()].sort((a, b) => a - b).map(id => <option key={id} value={id}>#{id}{names[String(id)] ? ` — ${names[String(id)]}` : ''}</option>)}</select></label>
       {selected !== null && <><div className="object-name"><label>Name <input maxLength={128} value={name} onChange={e => setName(e.target.value)} /></label><button onClick={() => void save()}>Save name</button></div>

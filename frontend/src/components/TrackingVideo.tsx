@@ -1,10 +1,10 @@
 import { forwardRef, useEffect, useId, useImperativeHandle, useMemo, useRef, useState } from 'react'
-import { frameAtTime, visibleTrackBox, pathAtTime } from './videoOverlay.mjs'
+import { frameAtTime, visibleTrackBox, pathAtTime, trackingTimeScale } from './videoOverlay.mjs'
 import type { VideoFrame } from './videoOverlay.mjs'
 import { createSynchronizedPlayback } from './synchronizedPlayback.mjs'
 import type { SynchronizedPlayback } from './synchronizedPlayback.mjs'
 
-type Props = {trackedURL?: string; originalURL?: string; trackedNeedsConversion: boolean; showTargetBoxes: boolean; frames: VideoFrame[]; selected: number | null; name: string; sourceWidth: number; sourceHeight: number; objectOptions: {id: number; name: string}[]; onSelectObject: (id: number | null) => void; onTimeChange: (time: number) => void; onPlayingChange: (playing: boolean) => void; onDurationChange: (duration: number) => void; onReadyChange: (ready: boolean) => void}
+type Props = {trackedURL?: string; originalURL?: string; trackedNeedsConversion: boolean; showTargetBoxes: boolean; frames: VideoFrame[]; fps: number; selected: number | null; name: string; sourceWidth: number; sourceHeight: number; objectOptions: {id: number; name: string}[]; onSelectObject: (id: number | null) => void; onTimeChange: (time: number) => void; onPlayingChange: (playing: boolean) => void; onDurationChange: (duration: number) => void; onReadyChange: (ready: boolean) => void}
 type OverlayMode = 'off' | 'selected' | 'all'
 export type TrackingVideoHandle = {play: () => void; pause: () => void; seek: (time: number) => void}
 type OverlaySettings = {overlayBoxScale: number; overlayBoxThickness: number; overlayPathThickness: number}
@@ -12,10 +12,12 @@ type AppSettings = {tracking: Partial<OverlaySettings> & Record<string, unknown>
 const overlayDefaults: OverlaySettings = {overlayBoxScale: 4, overlayBoxThickness: 1.5, overlayPathThickness: 1}
 const draftFrom = (settings: OverlaySettings) => ({overlayBoxScale: String(settings.overlayBoxScale), overlayBoxThickness: String(settings.overlayBoxThickness), overlayPathThickness: String(settings.overlayPathThickness)})
 
-export const TrackingVideo = forwardRef<TrackingVideoHandle, Props>(function TrackingVideo({trackedURL, originalURL, trackedNeedsConversion, showTargetBoxes, frames, selected, name, sourceWidth, sourceHeight, objectOptions, onSelectObject, onTimeChange, onPlayingChange, onDurationChange, onReadyChange}, ref) {
+export const TrackingVideo = forwardRef<TrackingVideoHandle, Props>(function TrackingVideo({trackedURL, originalURL, trackedNeedsConversion, showTargetBoxes, frames, fps, selected, name, sourceWidth, sourceHeight, objectOptions, onSelectObject, onTimeChange, onPlayingChange, onDurationChange, onReadyChange}, ref) {
   const tracked = useRef<HTMLVideoElement>(null)
   const original = useRef<HTMLVideoElement>(null)
   const controller = useRef<SynchronizedPlayback | null>(null)
+  const timeline = useRef({frameCount: frames.length, fps})
+  timeline.current = {frameCount: frames.length, fps}
   useImperativeHandle(ref, () => ({play: () => controller.current?.play(), pause: () => controller.current?.pause(), seek: time => controller.current?.seek(time)}), [])
   const [time, setTime] = useState(0)
   const [playing, setPlaying] = useState(false)
@@ -24,7 +26,7 @@ export const TrackingVideo = forwardRef<TrackingVideoHandle, Props>(function Tra
   const [trackedInfo, setTrackedInfo] = useState({loaded: false, failed: false, duration: 0})
   const [originalInfo, setOriginalInfo] = useState({loaded: false, failed: false, duration: 0})
   const [dimensions, setDimensions] = useState({width: 0, height: 0})
-  const [overlayMode, setOverlayMode] = useState<OverlayMode>('off')
+  const [overlayMode, setOverlayMode] = useState<OverlayMode>('selected')
   const maskID = `tracking-path-mask-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`
   const [overlaySettings, setOverlaySettings] = useState(overlayDefaults)
   const [overlayDraft, setOverlayDraft] = useState(() => draftFrom(overlayDefaults))
@@ -63,20 +65,21 @@ export const TrackingVideo = forwardRef<TrackingVideoHandle, Props>(function Tra
   }, [trackedURL, originalURL])
 
   useEffect(() => {
-    const videos = [trackedURL && !trackedInfo.failed ? tracked.current : null, originalURL && !originalInfo.failed ? original.current : null].filter((video): video is HTMLVideoElement => video !== null)
+    const videos = [tracked.current, original.current].filter((video): video is HTMLVideoElement => video !== null)
     setPlaying(false); setBuffering(false); onPlayingChange(false)
     if (!videos.length) return
     const player = createSynchronizedPlayback(videos, {
       onState: state => { setPlaying(state.wanted); setBuffering(state.buffering); onPlayingChange(state.wanted) },
       onTime: time => { setTime(time); onTimeChange(time) },
       onError: () => setError('Playback could not start. Please try again.'),
+      timeScale: video => trackingTimeScale(video.duration, timeline.current.frameCount, timeline.current.fps),
     })
     controller.current = player
     let request = 0
     const update = () => { player.update(); request = requestAnimationFrame(update) }
     request = requestAnimationFrame(update)
     return () => { cancelAnimationFrame(request); player.dispose(); if (controller.current === player) controller.current = null }
-  }, [trackedURL, originalURL, trackedInfo.failed, originalInfo.failed, onPlayingChange, onTimeChange])
+  }, [trackedURL, originalURL, onPlayingChange, onTimeChange])
 
   const points = useMemo(() => {
     if (selected === null) return []
@@ -90,15 +93,16 @@ export const TrackingVideo = forwardRef<TrackingVideoHandle, Props>(function Tra
   const showSelected = showTargetBoxes && overlayMode === 'selected'
   const showAll = showTargetBoxes && overlayMode === 'all'
   const path = pathAtTime(points, time)
-  const width = dimensions.width || sourceWidth, height = dimensions.height || sourceHeight
+  const width = sourceWidth || dimensions.width, height = sourceHeight || dimensions.height
   const box = track && width > 0 && height > 0 ? visibleTrackBox(track, width, height, overlaySettings.overlayBoxScale) : null
   const labelSize = Math.max(width, height) / 45
   const labelGap = Math.max(width, height) / 100
   const labelY = box ? (box.y >= labelSize + labelGap ? box.y - labelGap : Math.min(height - labelGap, box.y + box.height + labelSize + labelGap)) : 0
   const label = name ? `${name} (#${selected})` : `#${selected}`
   const available = [trackedURL && !trackedInfo.failed ? trackedInfo : null, originalURL && !originalInfo.failed ? originalInfo : null].filter((info): info is typeof trackedInfo => info !== null)
-  const ready = available.length > 0 && available.every(info => info.loaded)
+  const ready = available.some(info => info.loaded)
   const durations = available.map(info => info.duration).filter(duration => Number.isFinite(duration) && duration > 0)
+    .map(duration => duration / trackingTimeScale(duration, frames.length, fps))
   const duration = durations.length ? Math.min(...durations) : 0
   useEffect(() => { onDurationChange(duration); onReadyChange(ready) }, [duration, ready, onDurationChange, onReadyChange])
   const mismatch = durations.length === 2 && Math.abs(durations[0] - durations[1]) > 0.15
@@ -111,7 +115,10 @@ export const TrackingVideo = forwardRef<TrackingVideoHandle, Props>(function Tra
         <option value="selected">Selected object</option>
         <option value="all">All targets</option>
       </select></label>
-      <button type="button" disabled={!ready || points.length === 0} onClick={() => controller.current?.seek(points[0].time / 1000)}>Go to object’s first position</button>
+      <button type="button" disabled={!ready || points.length === 0} onClick={() => {
+        controller.current?.pause()
+        controller.current?.seek(points[0].time / 1000 + 0.5 / fps)
+      }}>Go to object’s first position</button>
     </div>
     <details className="video-overlay-settings"><summary>Overlay appearance</summary><div>
       <label>Box size multiplier <input type="number" min="1" max="20" step="0.5" value={overlayDraft.overlayBoxScale} onChange={e => setOverlayDraft(current => ({...current, overlayBoxScale: e.target.value}))}/></label>
@@ -120,7 +127,11 @@ export const TrackingVideo = forwardRef<TrackingVideoHandle, Props>(function Tra
       <button type="button" disabled={savingSettings || !validOverlaySettings} onClick={() => void saveOverlaySettings()}>{savingSettings ? 'Saving…' : 'Save appearance'}</button>
     </div>{settingsMessage && <p role="status">{settingsMessage}</p>}</details>
     <div className="video-comparison-grid">
-      <div><h3>Tracked video</h3>{trackedURL ? <><div className="tracked-video-player"><video ref={tracked} muted playsInline preload="auto" src={trackedURL} onLoadedMetadata={e => setTrackedInfo({loaded: true, failed: false, duration: e.currentTarget.duration})} onError={() => setTrackedInfo({loaded: false, failed: true, duration: 0})}>Your browser cannot play this video.</video></div>{trackedInfo.failed ? <p className="error" role="alert">The tracked video could not be played.</p> : trackedNeedsConversion && !trackedInfo.loaded ? <p className="muted" role="status">Preparing tracked video for playback…</p> : null}</> : <p className="muted">No tracked video is available.</p>}</div>
+      <div><h3>Tracked video</h3>{trackedURL ? <><div className="tracked-video-player"><video ref={tracked} muted playsInline preload="auto" src={trackedURL} onLoadedMetadata={e => setTrackedInfo({loaded: true, failed: false, duration: e.currentTarget.duration})} onError={() => setTrackedInfo({loaded: false, failed: true, duration: 0})}>Your browser cannot play this video.</video>
+        {showTargetBoxes && trackedInfo.loaded && track && !track.missed_frames && box && <svg className="tracked-video-overlay" viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" aria-hidden="true">
+          <rect {...box} fill="none" stroke="#ffe358" strokeWidth={overlaySettings.overlayBoxThickness} vectorEffect="non-scaling-stroke"/>
+        </svg>}
+      </div>{trackedInfo.failed ? <p className="error" role="alert">The tracked video could not be played.</p> : trackedNeedsConversion && !trackedInfo.loaded ? <p className="muted" role="status">Preparing tracked video for playback…</p> : null}</> : <p className="muted">No tracked video is available.</p>}</div>
       <div><h3>Original video</h3>{originalURL ? <><div className="tracked-video-player"><video ref={original} muted playsInline preload="auto" src={originalURL} onLoadedMetadata={e => { setOriginalInfo({loaded: true, failed: false, duration: e.currentTarget.duration}); setDimensions({width: e.currentTarget.videoWidth, height: e.currentTarget.videoHeight}) }} onError={() => setOriginalInfo({loaded: false, failed: true, duration: 0})}>Your browser cannot play this video.</video>{(showAll || showSelected && selected !== null) && width > 0 && height > 0 && <svg className="tracked-video-overlay" viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" aria-hidden="true">
         {showAll && currentTracks.filter(item => !item.missed_frames).map(item =>
           <rect key={item.id} {...visibleTrackBox(item, width, height, overlaySettings.overlayBoxScale)} fill="none" stroke="#ff5858" strokeWidth={overlaySettings.overlayBoxThickness} vectorEffect="non-scaling-stroke"/>)}

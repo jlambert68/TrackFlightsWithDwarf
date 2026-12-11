@@ -17,9 +17,9 @@ class FakeVideo extends EventTarget {
   finishSeek() { this.seeking = false; this.dispatchEvent(new Event('seeked')) }
 }
 
-const makePlayer = videos => {
+const makePlayer = (videos, timeScale) => {
   const states = [], times = [], errors = []
-  const player = createSynchronizedPlayback(videos, {onState: state => states.push(state), onTime: time => times.push(time), onError: error => errors.push(error)})
+  const player = createSynchronizedPlayback(videos, {onState: state => states.push(state), onTime: time => times.push(time), onError: error => errors.push(error), timeScale})
   return {player, states, times, errors}
 }
 
@@ -87,6 +87,32 @@ test('seeking while paused leaves both videos paused', () => {
   assert.equal(a.currentTime, 4); assert.equal(b.currentTime, 4)
   assert.equal(a.paused, true); assert.equal(b.paused, true)
   assert.equal(a.playCount, 0); assert.equal(b.playCount, 0)
+  player.dispose()
+})
+
+test('a late original joins the tracked video at the corresponding frame', async () => {
+  const tracked = new FakeVideo(), original = new FakeVideo()
+  original.readyState = 0
+  const {player, times, errors} = makePlayer([tracked, original], video => video === tracked ? 0.99998 : 1)
+  player.seek(10)
+  assert.equal(tracked.currentTime, 9.9998)
+  assert.equal(original.currentTime, 0)
+  tracked.finishSeek()
+  player.play()
+  await Promise.resolve()
+  assert.equal(tracked.paused, false)
+  assert.equal(original.playCount, 0)
+
+  original.readyState = 4
+  original.dispatchEvent(new Event('loadedmetadata'))
+  assert.equal(original.currentTime, 10)
+  original.finishSeek()
+  await Promise.resolve()
+  assert.equal(tracked.paused, false)
+  assert.equal(original.paused, false)
+  player.update()
+  assert.equal(times.at(-1), 10)
+  assert.deepEqual(errors, [])
   player.dispose()
 })
 

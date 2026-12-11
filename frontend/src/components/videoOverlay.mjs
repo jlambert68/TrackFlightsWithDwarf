@@ -24,6 +24,13 @@ export function selectionSeekTime(frames, selected, seconds) {
   return first ? first.time_ms / 1000 : undefined
 }
 
+// Report time on the tracking timeline when a CFR export rounded the nominal
+// FPS slightly. Real duration differences still use the shared clock as-is.
+export function trackingTimeScale(duration, frameCount, fps) {
+  if (!Number.isFinite(duration) || duration <= 0 || !frameCount || !fps) return 1
+  return Math.abs(frameCount / duration - fps) <= 0.001 ? duration * fps / frameCount : 1
+}
+
 // Crops can be sampled less often than tracking frames. Avoid showing a stale
 // image when there is a long gap in the saved crops.
 export function nearestCrop(crops, frame, maxDistance) {

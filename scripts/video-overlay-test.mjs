@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {frameAtTime, nearestCrop, pathAtTime, selectedTrackAtTime, selectionSeekTime, visibleTrackBox} from '../frontend/src/components/videoOverlay.mjs'
+import {frameAtTime, nearestCrop, pathAtTime, selectedTrackAtTime, selectionSeekTime, trackingTimeScale, visibleTrackBox} from '../frontend/src/components/videoOverlay.mjs'
 
 const frames = [
   {time_ms: 0, tracks: []},
@@ -82,4 +82,13 @@ test('makes a tiny marker visible without moving it outside the frame', () => {
   const larger = visibleTrackBox({box_x: 2000, box_y: 1000, box_width: 4, box_height: 4}, 3840, 2160, 8)
   assert.equal(larger.width, box.width * 2)
   assert.equal(larger.height, box.height * 2)
+})
+test('slightly rounded playback rates preserve the tracking frame number', () => {
+  const fps = 29.98354567251187, frames = 63778, trackedFPS = 29.984
+  const scale = trackingTimeScale(frames / trackedFPS, frames, fps)
+  const frame = 63022
+  const middle = (frame - 0.5) / fps
+  assert.equal(Math.floor(middle * trackedFPS * scale) + 1, frame)
+  assert.equal(Math.floor(middle * trackedFPS) + 1, frame + 1)
+  assert.equal(trackingTimeScale(2000, frames, fps), 1)
 })

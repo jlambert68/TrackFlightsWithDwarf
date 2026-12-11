@@ -1,20 +1,26 @@
 // Both videos use the same timeline. Only this controller starts, pauses or
 // seeks them; the first available video supplies the playback clock.
-export function createSynchronizedPlayback(videos, {onState, onTime, onError}) {
+export function createSynchronizedPlayback(videos, {onState, onTime, onError, timeScale = () => 1}) {
   let wanted = false, buffering = false, starting = false, disposed = false, generation = 0
+  let time = 0
   const cleanups = []
+  const availableVideos = () => videos.filter(video => video.readyState >= 1 && !video.error)
+  const position = video => video.currentTime / timeScale(video)
+  const endTime = media => Math.min(...media.map(video => video.duration / timeScale(video)).filter(Number.isFinite))
   const notify = () => onState({wanted, buffering})
-  const pauseMedia = () => { generation++; starting = false; for (const video of videos) video.pause() }
-  const ready = () => videos.every(video => !video.seeking && video.readyState >= 3)
+  const reportTime = seconds => { time = seconds; onTime(time) }
+  const pauseMedia = () => { generation++; starting = false; for (const video of availableVideos()) video.pause() }
+  const ready = media => media.every(video => !video.seeking && video.readyState >= 3)
   const startMedia = () => {
-    if (disposed || !wanted || starting || videos.some(video => video.seeking) || (buffering && !ready())) return
+    const media = availableVideos()
+    if (disposed || !wanted || starting || !media.length || media.some(video => video.seeking) || (buffering && !ready(media))) return
     buffering = false
     starting = true
     const current = ++generation
     notify()
     // Invoke play synchronously from the button handler to retain the user gesture.
     let starts
-    try { starts = videos.map(video => video.play()) } catch (error) { starts = [Promise.reject(error)] }
+    try { starts = media.map(video => video.play()) } catch (error) { starts = [Promise.reject(error)] }
     Promise.all(starts).then(() => {
       if (disposed || current !== generation) return
       starting = false
@@ -24,50 +30,60 @@ export function createSynchronizedPlayback(videos, {onState, onTime, onError}) {
       wanted = false; buffering = false; pauseMedia(); notify(); onError(error)
     })
   }
-  const waiting = () => {
-    if (!wanted || disposed) return
+  const waiting = event => {
+    if (!wanted || disposed || !availableVideos().includes(event.currentTarget)) return
     buffering = true
     pauseMedia()
     notify()
   }
   const available = () => {
-    if (wanted && (buffering || videos.some(video => video.paused)) && !videos.some(video => video.seeking) && (!buffering || ready())) startMedia()
+    const media = availableVideos()
+    if (wanted && (buffering || media.some(video => video.paused)) && !media.some(video => video.seeking) && (!buffering || ready(media))) startMedia()
   }
-  const ended = () => { wanted = false; buffering = false; pauseMedia(); notify(); onTime(videos[0]?.currentTime ?? 0) }
+  const seek = seconds => {
+    const media = availableVideos()
+    if (!media.length || !Number.isFinite(seconds)) return
+    const target = Math.max(0, Math.min(seconds, endTime(media)))
+    pauseMedia()
+    buffering = false
+    for (const video of media) {
+      const mediaTime = target * timeScale(video)
+      if (Math.abs(video.currentTime - mediaTime) > 0.001) video.currentTime = mediaTime
+    }
+    reportTime(target)
+    notify()
+    if (wanted && !media.some(video => video.seeking)) startMedia()
+  }
+  // An original video may take a long time to prepare. Let the ready video
+  // play independently and synchronize the other one when it becomes usable.
+  const mediaChanged = () => seek(time)
+  const ended = () => {
+    wanted = false; buffering = false; pauseMedia(); notify()
+    const primary = availableVideos()[0]
+    if (primary) reportTime(position(primary))
+  }
   for (const video of videos) {
-    for (const [name, handler] of [['waiting', waiting], ['canplay', available], ['seeked', available], ['ended', ended]]) {
+    for (const [name, handler] of [['waiting', waiting], ['canplay', available], ['seeked', available], ['ended', ended], ['loadedmetadata', mediaChanged], ['error', mediaChanged]]) {
       video.addEventListener(name, handler)
       cleanups.push(() => video.removeEventListener(name, handler))
     }
   }
-  const seek = seconds => {
-    if (!videos.length || !Number.isFinite(seconds)) return
-    const durations = videos.map(video => video.duration).filter(Number.isFinite)
-    const end = durations.length ? Math.min(...durations) : Infinity
-    const target = Math.max(0, Math.min(seconds, end))
-    pauseMedia()
-    buffering = false
-    for (const video of videos) if (Math.abs(video.currentTime - target) > 0.001) video.currentTime = target
-    onTime(target)
-    notify()
-    if (wanted && !videos.some(video => video.seeking)) startMedia()
-  }
   return {
     play() {
-      if (!videos.length || disposed) return
-      const durations = videos.map(video => video.duration).filter(Number.isFinite)
-      if (durations.length && videos[0].currentTime >= Math.min(...durations) - 0.001) seek(0)
+      const media = availableVideos()
+      if (!media.length || disposed) return
+      if (position(media[0]) >= endTime(media) - 0.001) seek(0)
       wanted = true; notify(); startMedia()
     },
     pause() { wanted = false; buffering = false; pauseMedia(); notify() },
     seek,
     update() {
-      if (!videos.length || disposed) return
-      const primary = videos[0]
-      onTime(primary.currentTime)
-      if (!wanted || buffering || primary.seeking || primary.paused) return
-      for (const video of videos.slice(1)) {
-        if (!video.seeking && Math.abs(video.currentTime - primary.currentTime) > 0.04) { seek(primary.currentTime); return }
+      const [primary, ...followers] = availableVideos()
+      if (!primary || disposed || primary.seeking) return
+      reportTime(position(primary))
+      if (!wanted || buffering || primary.paused) return
+      for (const video of followers) {
+        if (!video.seeking && Math.abs(position(video) - time) > 0.04) { seek(time); return }
       }
     },
     dispose() { disposed = true; wanted = false; pauseMedia(); for (const cleanup of cleanups) cleanup() },
