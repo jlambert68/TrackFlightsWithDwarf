@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { ObjectThumbnail, objectCropURL } from './ObjectThumbnail'
 
 type Detection = { id: number; x: number; y: number; width: number; height: number }
 type ReviewFrame = { source_frame: number; time_ms: number; detections: Detection[] }
@@ -86,7 +87,16 @@ export function UntrackedDetections({eventID, frameCount, originalAvailable, sho
   const frameIndex = Math.min(index, Math.max(0, frames.length - 1))
   const frame = frames[frameIndex]
   const activeSelection = selection && selection.sourceFrame === frame?.source_frame ? selection : null
-  const savedEntries = Object.entries(saved ?? {}).sort(([, a], [, b]) => a.source_frame - b.source_frame)
+  const savedEntries = useMemo(() => Object.entries(saved ?? {}).sort(([, a], [, b]) => a.source_frame - b.source_frame), [saved])
+  const savedFrames = useMemo(() => {
+    const sourceFrames = new Set(savedEntries.map(([, object]) => object.source_frame))
+    const framesBySource = new Map<number, ReviewFrame>()
+    if (sourceFrames.size) for (const frame of review?.frames ?? []) {
+      if (sourceFrames.has(frame.source_frame)) framesBySource.set(frame.source_frame, frame)
+      if (framesBySource.size === sourceFrames.size) break
+    }
+    return framesBySource
+  }, [review, savedEntries])
   const savedCount = savedEntries.length
   const savedIndex = savedEntries.findIndex(([id]) => Number(id) === activeSelection?.id)
   const previousSaved = savedIndex > 0 ? savedEntries[savedIndex - 1] : undefined
@@ -131,10 +141,17 @@ export function UntrackedDetections({eventID, frameCount, originalAvailable, sho
       <ul className="saved-object-list" aria-label="Saved objects">
         {savedEntries.map(([key, object]) => {
           const id = Number(key)
+          const savedFrame = savedFrames.get(object.source_frame)
+          const detection = savedFrame?.detections.find(detection => detection.id === id)
+          const thumbnail = originalAvailable && savedFrame && detection ? objectCropURL(
+            `${baseURL}/review-frame?time_ms=${savedFrame.time_ms}&thumbnail=1&source_frame=${savedFrame.source_frame}`, detection, review, 96) : undefined
           return <li key={key}><button type="button" disabled={!originalAvailable} aria-current={activeSelection?.id === id && frame?.source_frame === object.source_frame ? 'true' : undefined}
             onClick={() => openSavedObject(id, object)}>
-            <span>{object.name || `Detection ${id}`}</span>
-            <small>Frame {object.source_frame.toLocaleString()}</small>
+            <ObjectThumbnail src={thumbnail}/>
+            <span className="saved-object-label">
+              <span>{object.name || `Detection ${id}`}</span>
+              <small>Frame {object.source_frame.toLocaleString()}</small>
+            </span>
           </button></li>
         })}
       </ul></>}
@@ -238,16 +255,12 @@ function SavedObjectDetails({object, saving, onSave}: {object: SavedObject; savi
 
 function DetectionCrop({src, detection, width, height}: {src: string; detection: Detection; width: number; height: number}) {
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading')
-  const size = Math.max(96, 3 * Math.max(detection.width, detection.height))
-  const cropWidth = Math.min(width, size)
-  const cropHeight = Math.min(height, size)
-  const x = Math.max(0, Math.min(width - cropWidth, Math.round(detection.x + (detection.width - cropWidth) / 2)))
-  const y = Math.max(0, Math.min(height - cropHeight, Math.round(detection.y + (detection.height - cropHeight) / 2)))
-  if (status === 'error') return <p className="error" role="alert">Could not load the close-up.</p>
+  const crop = objectCropURL(src, detection, {width, height}, 96)
+  if (!crop || status === 'error') return <p className="error" role="alert">Could not load the close-up.</p>
   return <>
     {status === 'loading' && <p role="status">Loading close-up…</p>}
     <img
-      src={`${src}&crop=${x},${y},${cropWidth},${cropHeight}`}
+      src={crop}
       alt={`Close-up of detection ${detection.id} from the original recording`}
       onLoad={() => setStatus('ready')}
       onError={() => setStatus('error')}

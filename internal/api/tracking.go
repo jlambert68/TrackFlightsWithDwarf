@@ -37,7 +37,13 @@ type trackingState struct {
 	mu                sync.Mutex
 	namesMu           sync.Mutex
 	savedDetectionsMu sync.Mutex
+	frameStatsMu      sync.Mutex
+	frameStats        map[string]cachedTrackingFrameStats
 	videoMu           sync.Mutex
+	videoPreparations map[string]*videoPreparation
+	videoEncoderMu    sync.Mutex
+	videoProgressMu   sync.Mutex
+	videoPercent      map[string]int
 	relayMu           sync.Mutex
 	jobID             string
 	preview           []byte
@@ -287,6 +293,10 @@ func (s *Server) trackingStart(w http.ResponseWriter, r *http.Request) {
 	job := s.jobs.Start("object-tracking", func(ctx context.Context, progress func(float64, string)) error {
 		return s.runTracking(ctx, worker, req.Mode, input, req.Profile, original, req.Mask, req.FullVideo, req.trackingOptions, progress)
 	})
+	if job.ID == "" {
+		http.Error(w, "server is shutting down", http.StatusServiceUnavailable)
+		return
+	}
 	s.tracking.jobID = job.ID
 	writeJSON(w, 202, job)
 }
@@ -445,17 +455,17 @@ func (s *Server) trackingEventRoot(id string) (string, string) {
 	return s.trackingEventsRoot(), id
 }
 func (s *Server) trackingEvents(w http.ResponseWriter, r *http.Request) {
-	sampleItems := []map[string]any{}
-	if data, err := os.ReadFile(filepath.Join("testdata", "tracking", sampleEventID, "event.json")); err == nil && len(data) < 1<<20 {
-		var summary any
-		if json.Unmarshal(data, &summary) == nil {
-			sampleItems = append(sampleItems, map[string]any{"id": sampleEventID, "summary": summary})
+	items := []trackingEventListItem{}
+	if sampleRoot, err := os.OpenRoot(filepath.Join("testdata", "tracking")); err == nil {
+		if item, err := s.readTrackingEventListItem(sampleRoot, sampleEventID); err == nil {
+			items = append(items, item)
 		}
+		sampleRoot.Close()
 	}
 	root, err := os.OpenRoot(s.trackingEventsRoot())
 	if err != nil {
 		if os.IsNotExist(err) {
-			writeJSON(w, 200, map[string]any{"items": sampleItems})
+			writeJSON(w, 200, map[string]any{"items": items})
 			return
 		}
 		http.Error(w, "cannot list events", 500)
@@ -467,26 +477,15 @@ func (s *Server) trackingEvents(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "cannot list events", 500)
 		return
 	}
-	items := sampleItems
 	for _, entry := range dirs {
-		if entry.Name() == sampleEventID {
+		if entry.Name() == sampleEventID || !entry.IsDir() {
 			continue
 		}
-		if !entry.IsDir() {
-			continue
-		}
-		f, err := root.Open(filepath.Join(entry.Name(), "event.json"))
-		if err != nil {
-			continue
-		}
-		var summary any
-		err = json.NewDecoder(io.LimitReader(f, 1<<20)).Decode(&summary)
-		f.Close()
-		if err == nil {
-			items = append(items, map[string]any{"id": entry.Name(), "summary": summary})
+		if item, err := s.readTrackingEventListItem(root, entry.Name()); err == nil {
+			items = append(items, item)
 		}
 	}
-	sort.Slice(items, func(i, j int) bool { return items[i]["id"].(string) > items[j]["id"].(string) })
+	sort.Slice(items, func(i, j int) bool { return items[i].ID > items[j].ID })
 	writeJSON(w, 200, map[string]any{"items": items})
 }
 func (s *Server) trackingEventFiles(w http.ResponseWriter, r *http.Request) {
@@ -503,6 +502,7 @@ func (s *Server) trackingEventFiles(w http.ResponseWriter, r *http.Request) {
 	}
 	defer root.Close()
 	items := []string{}
+	thumbnails := map[int]string{}
 	priority := map[string]bool{}
 	for _, name := range []string{"event.json", "tracking.json", "untracked-detections.json", "saved-detections.json", "tracked.mp4", "tracked.avi", "track_names.json"} {
 		f, err := root.Open(filepath.Join(relativeID, name))
@@ -525,8 +525,14 @@ func (s *Server) trackingEventFiles(w http.ResponseWriter, r *http.Request) {
 			if priority[name] {
 				return nil
 			}
+			if crop, ok := strings.CutPrefix(name, "track_crops/object_"); ok && objectCropName.MatchString(entry.Name()) {
+				track, filename, _ := strings.Cut(crop, "/")
+				if id, err := strconv.Atoi(track); err == nil && id > 0 && filename == entry.Name() && thumbnails[id] == "" {
+					thumbnails[id] = name
+				}
+			}
 			switch strings.ToLower(filepath.Ext(path)) {
-			case ".json", ".jpg", ".png", ".gif", ".avi", ".mp4":
+			case ".json", ".jpg", ".jpeg", ".png", ".gif", ".avi", ".mp4":
 				if len(items) < 5000 {
 					items = append(items, name)
 				}
@@ -542,7 +548,7 @@ func (s *Server) trackingEventFiles(w http.ResponseWriter, r *http.Request) {
 	if openErr == nil {
 		original.Close()
 	}
-	writeJSON(w, 200, map[string]any{"items": items, "originalAvailable": openErr == nil})
+	writeJSON(w, 200, map[string]any{"items": items, "originalAvailable": openErr == nil, "objectThumbnails": thumbnails})
 }
 
 var objectCropName = regexp.MustCompile(`^frame_[0-9]+_[0-9]+ms\.jpe?g$`)
@@ -594,7 +600,7 @@ func (s *Server) trackingEventFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch strings.ToLower(filepath.Ext(name)) {
-	case ".json", ".jpg", ".png", ".gif", ".avi", ".mp4":
+	case ".json", ".jpg", ".jpeg", ".png", ".gif", ".avi", ".mp4":
 	default:
 		http.NotFound(w, r)
 		return

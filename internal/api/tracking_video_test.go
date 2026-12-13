@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,65 @@ import (
 	"strings"
 	"testing"
 )
+
+func TestTrackingDirectOriginalPlayback(t *testing.T) {
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	s := newTestServer(t)
+	dir := filepath.Join(s.trackingEventsRoot(), "event")
+	if err := os.MkdirAll(dir, 0750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "event.json"), []byte(`{"frames":10}`), 0640); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "original.mp4")
+	cmd := exec.Command(ffmpeg, "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=128x96:rate=10",
+		"-vf", "setpts=N+2*gte(N\\,4)", "-fps_mode", "passthrough", "-frames:v", "10",
+		"-c:v", "libx264", "-bf", "2", "-threads", "1", file)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("make original MP4: %v: %s", err, out)
+	}
+	before, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	thumbnail := func(query string) []byte {
+		t.Helper()
+		res := httptest.NewRecorder()
+		s.Handler().ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/api/v1/tracking/events/event/review-frame?thumbnail=1&crop=0,0,128,96&"+query, nil))
+		if res.Code != http.StatusOK || res.Header().Get("Content-Type") != "image/png" {
+			t.Fatalf("thumbnail: %d %s", res.Code, res.Body.String())
+		}
+		return res.Body.Bytes()
+	}
+	if got, want := thumbnail("time_ms=400&source_frame=5"), thumbnail("time_ms=600"); !bytes.Equal(got, want) {
+		t.Fatal("thumbnail did not use the requested source frame's presentation timestamp")
+	}
+	t.Setenv("PATH", t.TempDir())
+	handler := s.Handler()
+	route := "/api/v1/tracking/events/event/original-video"
+	timing := httptest.NewRecorder()
+	handler.ServeHTTP(timing, httptest.NewRequest(http.MethodGet, route+"-timing", nil))
+	var timeline mp4PlaybackTimeline
+	if timing.Code != http.StatusOK || json.Unmarshal(timing.Body.Bytes(), &timeline) != nil ||
+		len(timeline.FrameTimes) != 10 || timeline.FrameTimes[0] != 0 || timeline.FrameTimes[3] != .3 ||
+		timeline.FrameTimes[4] != .6 || timeline.FrameTimes[9] != 1.1 || timeline.Duration != 1.2 {
+		t.Fatalf("direct playback timing: %d %s", timing.Code, timing.Body.String())
+	}
+	request := httptest.NewRequest(http.MethodGet, route+"?direct=1", nil)
+	request.Header.Set("Range", "bytes=-32")
+	res := httptest.NewRecorder()
+	handler.ServeHTTP(res, request)
+	if res.Code != http.StatusPartialContent || res.Header().Get("Content-Type") != "video/mp4" || !bytes.Equal(res.Body.Bytes(), before[len(before)-32:]) {
+		t.Fatalf("direct playback did not serve original bytes: %d %s", res.Code, res.Header())
+	}
+	if _, err := os.Stat(filepath.Join(s.dataRoot, "tracking-playback")); !os.IsNotExist(err) {
+		t.Fatalf("direct playback created a conversion cache: %v", err)
+	}
+}
 
 func TestTrackingAVIPlaybackAndDownload(t *testing.T) {
 	if _, err := exec.LookPath("ffmpeg"); err != nil {

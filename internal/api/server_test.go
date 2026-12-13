@@ -30,7 +30,7 @@ func newTestServer(t *testing.T) *Server {
 	if err := store.Save(cfg); err != nil {
 		t.Fatal(err)
 	}
-	return NewServer(slog.New(slog.NewTextHandler(io.Discard, nil)), cfg, store, jobs.NewManager(), flight.NewService(), root)
+	return NewServer(slog.New(slog.NewTextHandler(io.Discard, nil)), cfg, store, jobs.NewManager(t.Context()), flight.NewService(), root)
 }
 
 func TestAircraftExpirySettingPersistsAndUpdatesReplay(t *testing.T) {

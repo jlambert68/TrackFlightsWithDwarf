@@ -70,6 +70,90 @@ test('corrects drift, clamps to the shorter video, and stops both at the end', a
   player.dispose()
 })
 
+test('loops both videos between the chosen times and allows paused inspection outside them', async () => {
+  const a = new FakeVideo(), b = new FakeVideo()
+  const {player, states} = makePlayer([a, b], video => video === a ? 0.99 : 1)
+  player.setLoop({start: 4, end: 5})
+  player.play()
+  assert.equal(a.currentTime, 3.96)
+  assert.equal(b.currentTime, 4)
+  a.finishSeek(); b.finishSeek(); await Promise.resolve()
+  a._time = 4.98 * 0.99; b._time = 4.98
+  player.update()
+  assert.equal(b.currentTime, 4.98)
+  a._time = 4.99 * 0.99; b._time = 4.99
+  player.update()
+  assert.equal(a.currentTime, 3.96)
+  assert.equal(b.currentTime, 4)
+  assert.equal(states.at(-1).wanted, true)
+  a.finishSeek(); b.finishSeek(); await Promise.resolve()
+
+  player.pause()
+  player.seek(8)
+  a.finishSeek(); b.finishSeek()
+  player.update()
+  assert.equal(b.currentTime, 8)
+  player.setLoop(null)
+  player.play()
+  assert.equal(b.currentTime, 8)
+  player.dispose()
+})
+
+test('holds each video on the last rendered frame before restarting both', async () => {
+  class FrameVideo extends FakeVideo {
+    requestVideoFrameCallback(callback) { this.renderFrame = callback; return 1 }
+    cancelVideoFrameCallback() { this.renderFrame = undefined }
+  }
+  const a = new FrameVideo(), b = new FrameVideo()
+  const {player} = makePlayer([a, b], video => video === a ? 0.99 : 1)
+  player.setLoop({start: 4, end: 5, lastFrame: 4.967})
+  player.play()
+  a.finishSeek(); b.finishSeek(); await Promise.resolve()
+  a._time = 4.969 * 0.99
+  b._time = 4.95
+  a.renderFrame(0, {mediaTime: 4.967 * 0.99})
+  assert.equal(a.paused, true)
+  assert.equal(b.paused, false)
+  assert.equal(a.seeking || b.seeking, false)
+  b.renderFrame(0, {mediaTime: 4.967})
+  assert.equal(a.currentTime, 3.96)
+  assert.equal(b.currentTime, 4)
+  a.finishSeek(); b.finishSeek(); await Promise.resolve()
+  assert.equal(a.paused || b.paused, false)
+  player.dispose()
+})
+
+test('keeps a single-frame loop still and resumes playback when cleared', async () => {
+  const a = new FakeVideo(), b = new FakeVideo()
+  const {player, states} = makePlayer([a, b])
+  player.setLoop({start: 4.001, end: 4.033, lastFrame: 4})
+  player.play()
+  a.finishSeek(); b.finishSeek(); player.update()
+  assert.equal(a.currentTime, 4.001)
+  assert.equal(b.currentTime, 4.001)
+  assert.equal(a.paused && b.paused, true)
+  assert.equal(states.at(-1).wanted, true)
+  player.setLoop(null)
+  await Promise.resolve()
+  assert.equal(a.paused || b.paused, false)
+  player.dispose()
+})
+
+test('the loop restarts when a video ends at the loop boundary', async () => {
+  const a = new FakeVideo(), b = new FakeVideo()
+  b.duration = 12
+  const {player, states} = makePlayer([a, b])
+  player.setLoop({start: 10, end: 15})
+  player.play()
+  a.finishSeek(); b.finishSeek(); await Promise.resolve()
+  b._time = 12
+  b.dispatchEvent(new Event('ended'))
+  assert.equal(a.currentTime, 10)
+  assert.equal(b.currentTime, 10)
+  assert.equal(states.at(-1).wanted, true)
+  player.dispose()
+})
+
 test('playback failures stop both videos', async () => {
   const a = new FakeVideo(), b = new FakeVideo()
   b.play = () => Promise.reject(new Error('playback blocked'))
@@ -87,6 +171,36 @@ test('seeking while paused leaves both videos paused', () => {
   assert.equal(a.currentTime, 4); assert.equal(b.currentTime, 4)
   assert.equal(a.paused, true); assert.equal(b.paused, true)
   assert.equal(a.playCount, 0); assert.equal(b.playCount, 0)
+  player.dispose()
+})
+
+test('keeps the latest seek from before metadata loads until both players catch up', () => {
+  const tracked = new FakeVideo(), original = new FakeVideo()
+  tracked.readyState = original.readyState = 0
+  const {player, states, times} = makePlayer([tracked, original])
+  player.seek(6)
+  player.seek(8)
+
+  for (const video of [tracked, original]) {
+    video.readyState = 4
+    video.dispatchEvent(new Event('loadedmetadata'))
+    assert.equal(video.currentTime, 8)
+  }
+  tracked.finishSeek()
+  tracked._time = 7
+  player.update()
+  assert.equal(states.at(-1).seeking, true)
+  assert.equal(times.at(-1), 8)
+
+  player.seek(9)
+  original.finishSeek()
+  assert.equal(states.at(-1).seeking, true)
+  tracked.finishSeek()
+  assert.equal(states.at(-1).seeking, false)
+  player.update()
+  assert.equal(times.at(-1), 9)
+  assert.equal(tracked.currentTime, original.currentTime)
+  assert.equal(tracked.paused && original.paused, true)
   player.dispose()
 })
 
@@ -112,6 +226,48 @@ test('a late original joins the tracked video at the corresponding frame', async
   assert.equal(original.paused, false)
   player.update()
   assert.equal(times.at(-1), 10)
+  assert.deepEqual(errors, [])
+  player.dispose()
+})
+
+test('a rate below the browser limit paces both videos without seeking', async () => {
+  class LimitedVideo extends FakeVideo {
+    _rate = 1
+    get playbackRate() { return this._rate }
+    set playbackRate(rate) {
+      if (rate < 0.0625) throw new RangeError('unsupported playback rate')
+      this._rate = rate
+    }
+  }
+  const tracked = new LimitedVideo(), original = new LimitedVideo()
+  const {player, states, errors} = makePlayer([tracked, original])
+  player.seek(0.5 / 30)
+  tracked.finishSeek(); original.finishSeek()
+  player.setRate(1 / 20)
+  player.play()
+  await Promise.resolve()
+  assert.equal(tracked.playbackRate, 0.063)
+  assert.equal(original.playbackRate, 0.063)
+  player.update(0)
+  tracked._time += 0.063; original._time += 0.063
+  player.update(1000)
+  assert.equal(tracked.paused, true)
+  assert.equal(original.paused, true)
+  assert.equal(states.at(-1).wanted, true)
+  player.update(1200)
+  assert.equal(tracked.paused, true)
+  player.update(1270)
+  await Promise.resolve()
+  assert.equal(tracked.paused, false)
+  assert.equal(original.paused, false)
+  assert.equal(tracked.seeking || original.seeking, false)
+
+  player.setRate(0.25)
+  await Promise.resolve()
+  assert.equal(tracked.playbackRate, 0.25)
+  assert.equal(original.playbackRate, 0.25)
+  assert.equal(tracked.paused, false)
+  assert.equal(original.paused, false)
   assert.deepEqual(errors, [])
   player.dispose()
 })

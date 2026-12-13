@@ -7,9 +7,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -191,9 +193,9 @@ func (s *Service) RunReceiver(ctx context.Context, device, gain, ppm string) err
 	if err != nil {
 		return err
 	}
-	cmd.Stderr = io.Discard
+	cmd.Stderr = os.Stderr
 	if err = cmd.Start(); err != nil {
-		return err
+		return fmt.Errorf("start rtl_adsb for device %q: %w", device, err)
 	}
 	s.mu.Lock()
 	s.running = true
@@ -202,5 +204,8 @@ func (s *Service) RunReceiver(ctx context.Context, device, gain, ppm string) err
 	defer func() { s.mu.Lock(); s.running = false; s.mu.Unlock() }()
 	readErr := s.Read(ctx, stdout)
 	waitErr := cmd.Wait()
-	return errors.Join(readErr, waitErr)
+	if err := errors.Join(readErr, waitErr); err != nil {
+		return fmt.Errorf("rtl_adsb device %q: %w", device, err)
+	}
+	return nil
 }

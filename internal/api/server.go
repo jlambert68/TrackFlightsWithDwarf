@@ -109,6 +109,8 @@ func (s *Server) HandlerWithShutdown(shutdown func()) http.Handler {
 	mux.HandleFunc("GET /api/v1/tracking/events/{id}/files/{path...}", s.trackingEventFile)
 	mux.HandleFunc("GET /api/v1/tracking/events/{id}/video", s.trackingEventVideo)
 	mux.HandleFunc("GET /api/v1/tracking/events/{id}/original-video", s.trackingOriginalVideo)
+	mux.HandleFunc("GET /api/v1/tracking/events/{id}/original-video-timing", s.trackingOriginalVideoTiming)
+	mux.HandleFunc("GET /api/v1/tracking/events/{id}/original-video-progress", s.trackingOriginalVideoProgress)
 	mux.HandleFunc("GET /api/v1/tracking/events/{id}/review-frame", s.trackingReviewFrame)
 	mux.HandleFunc("GET /api/v1/tracking/events/{id}/saved-detections", s.trackingSavedDetections)
 	mux.HandleFunc("PUT /api/v1/tracking/events/{id}/saved-detections/{detection}", s.trackingSavedDetections)
@@ -214,6 +216,10 @@ func (s *Server) startDemoJob(w http.ResponseWriter, r *http.Request) {
 		}
 		return nil
 	})
+	if job.ID == "" {
+		http.Error(w, "server is shutting down", http.StatusServiceUnavailable)
+		return
+	}
 	writeJSON(w, http.StatusAccepted, job)
 }
 func (s *Server) events(w http.ResponseWriter, r *http.Request) {

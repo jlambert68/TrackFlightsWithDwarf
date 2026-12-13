@@ -1,29 +1,118 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import './objectTracking.css'
 import { TrackedObjects } from './TrackedObjects'
 import { UntrackedDetections } from './UntrackedDetections'
 
-type TrackingEvent = {id: string; summary: {source?: string; no_tracks?: boolean; untracked_detection_frames?: number} | null}
+type TrackingEvent = {
+  id: string
+  summary: {
+    source?: string
+    no_tracks?: boolean
+    frames?: number
+    created_at?: string
+    started_at?: string
+    tracked_video?: string
+    untracked_detection_frames?: number
+  } | null
+  trackedObjects?: number
+  durationSeconds?: number
+  savedObjects?: number
+}
+type EventFiles = {items: string[]; originalAvailable?: boolean; objectThumbnails?: Record<string, string>}
+const emptyEventFiles = {items: [] as string[], originalAvailable: false, objectThumbnails: {}}
+
+const eventName = (event: TrackingEvent) => event.summary?.source || event.id
+const eventDate = (event: TrackingEvent) => event.summary?.created_at || event.summary?.started_at
+const formatCount = (value?: number) => value?.toLocaleString() ?? '—'
+const dateFormat = new Intl.DateTimeFormat(undefined, {dateStyle: 'medium', timeStyle: 'short'})
+const textOrder = new Intl.Collator(undefined, {numeric: true, sensitivity: 'base'})
+
+function eventTimestamp(event: TrackingEvent) {
+  const timestamp = Date.parse(eventDate(event) ?? '')
+  return Number.isFinite(timestamp) ? timestamp : undefined
+}
+
+function formatDuration(seconds?: number) {
+  if (seconds === undefined || !Number.isFinite(seconds) || seconds < 0) return '—'
+  if (seconds < 60) return `${seconds.toLocaleString(undefined, {maximumFractionDigits: 1})} s`
+  const total = Math.round(seconds)
+  const hours = Math.floor(total / 3600)
+  const minutes = Math.floor(total / 60) % 60
+  const remainder = String(total % 60).padStart(2, '0')
+  return hours ? `${hours}:${String(minutes).padStart(2, '0')}:${remainder}` : `${minutes}:${remainder}`
+}
+
+function trackingResult(event: TrackingEvent) {
+  if (event.summary?.no_tracks || event.trackedObjects === 0) return 'No moving objects tracked'
+  if (event.trackedObjects !== undefined) return 'Moving objects tracked'
+  if (event.summary?.untracked_detection_frames) return 'Untracked detections'
+  if (event.summary?.tracked_video) return 'Tracked video available'
+}
+
+type SortDirection = 'ascending' | 'descending'
+type SortValue = string | number | null | undefined
+type SortColumn = {label: string; value: (event: TrackingEvent) => SortValue; initialDirection: SortDirection; alignCount?: boolean}
+const columns = {
+  name: {label: 'Video or event', value: eventName, initialDirection: 'ascending'},
+  date: {label: 'Date', value: eventTimestamp, initialDirection: 'descending'},
+  duration: {label: 'Length', value: event => event.durationSeconds, initialDirection: 'descending'},
+  result: {label: 'Tracking result', value: trackingResult, initialDirection: 'ascending'},
+  tracked: {label: 'Tracked objects', value: event => event.trackedObjects, initialDirection: 'descending', alignCount: true},
+  untracked: {label: 'Frames with untracked detections', value: event => event.summary?.untracked_detection_frames, initialDirection: 'descending', alignCount: true},
+  saved: {label: 'Saved objects', value: event => event.savedObjects, initialDirection: 'descending', alignCount: true},
+} satisfies Record<string, SortColumn>
+type SortKey = keyof typeof columns
+const columnKeys = Object.keys(columns) as SortKey[]
+
+function compareSortValues(a: SortValue, b: SortValue, direction: SortDirection) {
+  if (a == null) return b == null ? 0 : 1
+  if (b == null) return -1
+  const order = typeof a === 'number' && typeof b === 'number' ? a - b : textOrder.compare(String(a), String(b))
+  return direction === 'ascending' ? order : -order
+}
 
 export function TrackingEvents() {
   const [events, setEvents] = useState<TrackingEvent[]>([])
+  const [sort, setSort] = useState<{key: SortKey; direction: SortDirection}>({key: 'date', direction: 'descending'})
+  const [onlyUntracked, setOnlyUntracked] = useState(false)
+  const tableRegion = useRef<HTMLDivElement>(null)
   const [selectedID, setSelectedID] = useState('')
-  const [files, setFiles] = useState<string[]>([])
-  const [originalAvailable, setOriginalAvailable] = useState(false)
+  const [eventFiles, setEventFiles] = useState<{id: string; details: EventFiles}>()
+  const {items: files, originalAvailable = false, objectThumbnails = emptyEventFiles.objectThumbnails} =
+    eventFiles?.id === selectedID ? eventFiles.details : emptyEventFiles
   const [error, setError] = useState('')
   const [filesError, setFilesError] = useState('')
   const [loading, setLoading] = useState(true)
   const [showTargetBoxes, setShowTargetBoxes] = useState(true)
-  const selected = events.find(event => event.id === selectedID)
+  const visibleEvents = useMemo(() => {
+    const {value} = columns[sort.key]
+    return events
+      .filter(event => !onlyUntracked || (event.summary?.untracked_detection_frames ?? 0) > 0)
+      .sort((a, b) => compareSortValues(value(a), value(b), sort.direction) ||
+        compareSortValues(eventTimestamp(a), eventTimestamp(b), 'descending'))
+  }, [events, onlyUntracked, sort])
+  const selected = visibleEvents.find(event => event.id === selectedID)
   const noTracks = selected?.summary?.no_tracks === true
   const reviewFrames = selected?.summary?.untracked_detection_frames ?? 0
+
+  function sortBy(key: SortKey) {
+    setSort(current => {
+      if (current.key !== key) return {key, direction: columns[key].initialDirection}
+      return {key, direction: current.direction === 'ascending' ? 'descending' : 'ascending'}
+    })
+    if (tableRegion.current) tableRegion.current.scrollTop = 0
+  }
 
   const refresh = useCallback(async (signal?: AbortSignal) => {
     try {
       const response = await fetch('/api/v1/tracking/events', {signal, cache: 'no-store'})
       if (!response.ok) throw new Error('Could not list recorded events')
       const data: {items: TrackingEvent[]} = await response.json()
-      if (!signal?.aborted) { setEvents(data.items); setError(''); setLoading(false) }
+      if (!signal?.aborted) {
+        setEvents(data.items)
+        setError('')
+        setLoading(false)
+      }
     } catch (e) {
       if (!signal?.aborted) { setError(e instanceof Error ? e.message : 'Could not list recorded events'); setLoading(false) }
     }
@@ -37,35 +126,66 @@ export function TrackingEvents() {
   }, [refresh])
 
   useEffect(() => {
-    setFiles([])
-    setOriginalAvailable(false)
     setFilesError('')
     if (!selectedID) return
     const controller = new AbortController()
     fetch(`/api/v1/tracking/events/${encodeURIComponent(selectedID)}/files`, {signal: controller.signal})
-      .then(r => r.ok ? r.json() : Promise.reject()).then((data: {items: string[]; originalAvailable?: boolean}) => { setFiles(data.items); setOriginalAvailable(data.originalAvailable === true) })
+      .then(r => r.ok ? r.json() : Promise.reject())
+      .then((details: EventFiles) => {
+        if (!controller.signal.aborted) setEventFiles({id: selectedID, details})
+      })
       .catch(() => { if (!controller.signal.aborted) setFilesError('Could not load event files') })
     return () => controller.abort()
   }, [selectedID])
 
-  const fileURL = (path: string) => `/api/v1/tracking/events/${encodeURIComponent(selectedID)}/files/${path.split('/').map(encodeURIComponent).join('/')}`
+  const fileURL = useCallback((path: string) => `/api/v1/tracking/events/${encodeURIComponent(selectedID)}/files/${path.split('/').map(encodeURIComponent).join('/')}`, [selectedID])
   const crop = files.find(file => /\.(jpg|png)$/i.test(file))
   const video = files.find(file => file === 'tracked.mp4') ?? files.find(file => file === 'tracked.avi')
   const trackedURL = video === 'tracked.avi' ? `/api/v1/tracking/events/${encodeURIComponent(selectedID)}/video` : video ? fileURL(video) : undefined
   const originalURL = originalAvailable ? `/api/v1/tracking/events/${encodeURIComponent(selectedID)}/original-video` : undefined
   const hasTrackingPlayback = reviewFrames === 0 || Boolean(video) || files.includes('tracking.json')
   return <section className="tracking-results">
-    <h2>Recorded events</h2>
-    <button onClick={() => void refresh()}>Refresh events</button>
+    <h2>Processed videos</h2>
+    <div className="tracking-event-controls">
+      <button type="button" onClick={() => void refresh()}>Refresh events</button>
+      <label><input type="checkbox" checked={onlyUntracked} onChange={event => {
+        setOnlyUntracked(event.currentTarget.checked)
+        if (tableRegion.current) tableRegion.current.scrollTop = 0
+      }}/> Only videos with untracked detections</label>
+    </div>
     {error && <p className="error" role="alert">{error}</p>}
-    {loading ? <p className="muted">Loading events…</p> : events.length === 0 ? <p className="muted">No recorded events yet. Start a tracking session to record events.</p> : <div className="tracking-event-list">
-      {events.map(event => {
-        const name = event.summary?.source ?? event.id
-        let label = event.id
-        if (event.summary?.no_tracks) label = `${name} · No moving objects tracked`
-        else if (event.summary?.untracked_detection_frames) label = `${name} · Untracked detections`
-        return <button key={event.id} className={selectedID === event.id ? 'selected' : ''} onClick={() => setSelectedID(event.id)}>{label}</button>
-      })}
+    {loading ? <p className="muted">Loading processed videos…</p> : visibleEvents.length === 0 ? <p className="muted">{onlyUntracked && events.length > 0 ? 'No videos have untracked detections.' : 'No processed videos yet.'}</p> : <div ref={tableRegion} className="tracking-event-list" role="region" aria-label="Processed videos" tabIndex={0}>
+      <table>
+        <thead><tr>{columnKeys.map(key => {
+          const column: SortColumn = columns[key]
+          const direction = sort.key === key ? sort.direction : undefined
+          return <th key={key} scope="col" aria-sort={direction} className={column.alignCount ? 'tracking-event-count' : undefined}>
+            <button type="button" onClick={() => sortBy(key)}>
+              {column.label}
+              <span aria-hidden="true">{direction === 'ascending' ? '▲' : direction === 'descending' ? '▼' : '↕'}</span>
+            </button>
+          </th>
+        })}</tr></thead>
+        <tbody>{visibleEvents.map(event => {
+          const date = eventDate(event)
+          const current = selectedID === event.id
+          const frames = event.summary?.frames
+          return <tr key={event.id} className={current ? 'selected' : undefined}>
+            <th scope="row">
+              <button type="button" aria-current={current ? 'true' : undefined} onClick={() => setSelectedID(event.id)}>
+                {eventName(event)}
+              </button>
+              {event.summary?.source && <small>{event.id}</small>}
+            </th>
+            <td className="tracking-event-date">{date && Number.isFinite(Date.parse(date)) ? <time dateTime={date}>{dateFormat.format(new Date(date))}</time> : '—'}</td>
+            <td>{formatDuration(event.durationSeconds)}{frames !== undefined && <small>{formatCount(frames)} frames</small>}</td>
+            <td>{trackingResult(event) ?? '—'}</td>
+            <td className="tracking-event-count">{formatCount(event.trackedObjects)}</td>
+            <td className="tracking-event-count">{formatCount(event.summary?.untracked_detection_frames)}</td>
+            <td className="tracking-event-count">{formatCount(event.savedObjects)}</td>
+          </tr>
+        })}</tbody>
+      </table>
     </div>}
     {selected && <section>
       <h3>{noTracks || reviewFrames > 0 ? selected.summary?.source ?? selected.id : selected.id}</h3>
@@ -74,7 +194,7 @@ export function TrackingEvents() {
       {noTracks ? <p>No moving objects tracked.</p> : <>
         {video && <p><a href={fileURL(video)} download={video}>Download tracked video ({video === 'tracked.avi' ? 'AVI' : 'MP4'})</a></p>}
         {crop && <img className="tracking-crop" src={fileURL(crop)} alt="Tracked object crop"/>}
-        {hasTrackingPlayback && <TrackedObjects eventID={selectedID} files={files} fileURL={fileURL} trackedURL={trackedURL} originalURL={originalURL} trackedNeedsConversion={video === 'tracked.avi'} showTargetBoxes={showTargetBoxes}/>}
+        {hasTrackingPlayback && <TrackedObjects key={selectedID} eventID={selectedID} files={files} fileURL={fileURL} objectThumbnails={objectThumbnails} trackedURL={trackedURL} originalURL={originalURL} trackedNeedsConversion={video === 'tracked.avi'} showTargetBoxes={showTargetBoxes}/>}
       </>}
       {reviewFrames > 0 && <UntrackedDetections key={selected.id} eventID={selected.id} frameCount={reviewFrames} originalAvailable={originalAvailable} showBoxes={showTargetBoxes}/>}
       <details><summary>Event details</summary><pre>{JSON.stringify(selected.summary, null, 2)}</pre></details>

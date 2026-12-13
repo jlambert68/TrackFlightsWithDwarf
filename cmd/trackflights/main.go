@@ -9,9 +9,11 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -43,12 +45,12 @@ func main() {
 	if !filepath.IsAbs(cfg.Flight.TrackingDir) {
 		cfg.Flight.TrackingDir = filepath.Join(dataRoot, cfg.Flight.TrackingDir)
 	}
-	manager := jobs.NewManager()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	manager := jobs.NewManager(ctx)
 	flights := flight.NewService(flight.Receiver{Name: cfg.Flight.HomeName, Latitude: cfg.Flight.Latitude, Longitude: cfg.Flight.Longitude})
 	server := api.NewServer(logger, cfg, store, manager, flights, dataRoot)
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	httpServer := &http.Server{
 		Addr:              cfg.Server.ListenAddress,
 		Handler:           server.HandlerWithShutdown(stop),
@@ -56,10 +58,16 @@ func main() {
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
+	listener, err := net.Listen("tcp", httpServer.Addr)
+	if err != nil {
+		logger.Error("HTTP server failed", "error", err)
+		os.Exit(1)
+	}
+	address := listener.Addr().(*net.TCPAddr)
+	logger.Info("TrackFlights server started", "address", address.String(), "dataRoot", dataRoot, "url", browserURL(address))
 	go server.RunNostr(ctx, logger)
 	go func() {
-		logger.Info("TrackFlights server started", "address", cfg.Server.ListenAddress, "dataRoot", dataRoot)
-		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := httpServer.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("HTTP server failed", "error", err)
 			stop()
 		}
@@ -70,14 +78,35 @@ func main() {
 		logger.Error("both TRACKFLIGHTS_SDR_URL and TRACKFLIGHTS_CALLBACK_URL are required")
 	}
 	<-ctx.Done()
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	if err := httpServer.Shutdown(shutdownCtx); err != nil {
+	httpCtx, cancelHTTP := context.WithTimeout(context.Background(), 3*time.Second)
+	if err := httpServer.Shutdown(httpCtx); errors.Is(err, context.DeadlineExceeded) {
+		// A browser may stop reading a video while the connection is still open.
+		if err := httpServer.Close(); err != nil {
+			logger.Error("could not close remaining HTTP connections", "error", err)
+		}
+	} else if err != nil {
 		logger.Error("graceful shutdown failed", "error", err)
 	}
+	cancelHTTP()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
 	if err := manager.Shutdown(shutdownCtx); err != nil {
 		logger.Error("jobs did not finish shutting down", "error", err)
 	}
+}
+
+func browserURL(address *net.TCPAddr) string {
+	host := address.IP.String()
+	if address.IP.IsUnspecified() {
+		host = "::1"
+		if address.IP.To4() != nil {
+			host = "127.0.0.1"
+		}
+	} else if address.Zone != "" {
+		host += "%" + address.Zone
+	}
+	link := url.URL{Scheme: "http", Host: net.JoinHostPort(host, strconv.Itoa(address.Port)), Path: "/"}
+	return link.String()
 }
 
 // subscribeSDR retries after loss of the receiver's callback heartbeat.

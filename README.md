@@ -11,8 +11,8 @@ packages.
 make run
 ```
 
-Open `http://127.0.0.1:8080`. Runtime data defaults to `./data`; set
-`TRACKFLIGHTS_DATA_ROOT` to use another location.
+Open the URL in the startup log. The default is `http://127.0.0.1:8080/`.
+Runtime data defaults to `./data`. Set `TRACKFLIGHTS_DATA_ROOT` to use another location.
 
 To stop TrackFlights from the server machine, select **Shut down backend** in
 the sidebar and confirm. Running jobs are canceled before the backend exits.
@@ -399,10 +399,30 @@ thresholds. The view shows an annotated preview, progress and event files;
 the stop button cancels the worker. Recorded events are stored in the configured
 `tracking.outputDir` beneath the data root by default.
 
-Open **Events** to browse recorded tracking events and their files. The same
-event list is also available in **Object tracking**, and refreshes while a
-session is running. If a recorded video yields no moving objects, it appears
-in the list with that result and no encoded video is created.
+Open **Events** or **Object tracking** to browse the **Processed videos** table.
+It shows each recording's length, tracking result, tracked object count, frames
+with untracked detections, and saved object count when available. Select **Only
+videos with untracked detections** to filter the table. Click a column header
+to sort by it, or click it again to reverse the order. Select a video or event
+to open its replay and files. If a recorded video yields no moving
+objects, it appears in the table with that result and no encoded video is created.
+In tracked replay, **Playback speed** slows both videos down to **1/20×**.
+Choose **Fullscreen** above either video to enlarge it with its tracking
+overlays. Press **Esc** to return to the comparison.
+The object picker shows the first detection timestamp and the span through
+the last detected frame, including that frame and any gaps in the track.
+Select an object and use **Previous frame** and **Next frame**, or press
+**Left Arrow** and **Right Arrow** in replay, to pause and step through its
+detections with the target box visible. The same controls step through video
+frames when no object is selected or the selected object has just one
+detection. Press **Home** or **End** to jump to
+the object's first or last detected frame. Set **Frames to loop** and choose
+**Loop from this frame** to repeat a range from the current frame. Replay shows
+FFmpeg conversion progress while the original video is being prepared.
+The **Close-up** magnifies a 50 × 50 pixel crop from the original recording by
+default and follows the selected object's tracking box. When there is no box to
+follow, click the original video or use **Ctrl + arrow keys** to move the crop.
+Change **Crop size (px)** to inspect a smaller or larger area.
 Open a recorded video's **Review untracked detections** panel to step through
 source frames containing detections that never qualified as tracks. These runs
 include an `untracked-detections.json` file with frame numbers, timestamps,
@@ -479,8 +499,13 @@ by default for new event clips; saving these files requires additional disk
 space. For older events without an original clip, the app tries to recover
 the corresponding frames from an uploaded source when the event uniquely
 matches a full session. Events without a saved or uniquely matched original
-show the tracked video alone. Original videos are converted to a cached
-browser-compatible MP4 on first viewing and require FFmpeg and disk space.
+show the tracked video alone. Compatible originals play directly using their
+MP4 frame timestamps to align with the tracking data. FFmpeg prepares a cached
+playback copy when the browser cannot play the original or when an older event
+needs a frame range cut from a full recording. Preparation continues on the
+running server if you leave replay. Finished copies are saved under
+`data/tracking-playback` by default and reused on later visits, including
+after an app restart.
 
 Expand **Overlay appearance** above the videos to adjust the selected-object
 box size, box line thickness and tracking line thickness. These settings are

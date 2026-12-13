@@ -1,5 +1,9 @@
 // Metadata timestamps are relative to the first frame in each recorded video.
 export function frameAtTime(frames, seconds) {
+  return frames[frameIndexAtTime(frames, seconds)]
+}
+
+export function frameIndexAtTime(frames, seconds) {
   const time = seconds * 1000
   let low = 0, high = frames.length
   while (low < high) {
@@ -7,7 +11,7 @@ export function frameAtTime(frames, seconds) {
     if (frames[middle].time_ms <= time + 0.1) low = middle + 1
     else high = middle
   }
-  return low ? frames[low - 1] : undefined
+  return low - 1
 }
 
 export function selectedTrackAtTime(frames, selected, seconds) {
@@ -15,13 +19,26 @@ export function selectedTrackAtTime(frames, selected, seconds) {
   return frameAtTime(frames, seconds)?.tracks?.find(track => track.id === selected)
 }
 
-// Selecting an object outside its visible interval should reveal it in all views.
-export function selectionSeekTime(frames, selected, seconds) {
-  if (selected == null) return undefined
-  const current = selectedTrackAtTime(frames, selected, seconds)
-  if (current && !current.missed_frames) return undefined
-  const first = frames.find(frame => frame.tracks?.some(track => track.id === selected && !track.missed_frames))
-  return first ? first.time_ms / 1000 : undefined
+// Points contain only actual detections of the selected object. Frame stepping
+// skips any frames where the tracker only retained a last-seen position.
+export function adjacentTrackTimes(points, timeMS) {
+  const next = nextPointIndex(points, timeMS)
+  const before = points[next - 1]
+  return {
+    previous: before?.time === timeMS ? points[next - 2]?.time : before?.time,
+    next: points[next]?.time,
+  }
+}
+
+export function adjacentReplayTimes(frames, points, frameIndex) {
+  if (points.length > 1) return adjacentTrackTimes(points, frames[frameIndex]?.time_ms ?? -Infinity)
+  return {previous: frames[frameIndex - 1]?.time_ms, next: frames[frameIndex + 1]?.time_ms}
+}
+
+export function replayFrameSeekTime(frames, timeMS, fps) {
+  const following = frames[frameIndexAtTime(frames, timeMS / 1000) + 1]?.time_ms
+  const secondsInFrame = following > timeMS ? (following - timeMS) / 1000 : 1 / fps
+  return timeMS / 1000 + secondsInFrame / 2
 }
 
 // Report time on the tracking timeline when a CFR export rounded the nominal
@@ -29,6 +46,35 @@ export function selectionSeekTime(frames, selected, seconds) {
 export function trackingTimeScale(duration, frameCount, fps) {
   if (!Number.isFinite(duration) || duration <= 0 || !frameCount || !fps) return 1
   return Math.abs(frameCount / duration - fps) <= 0.001 ? duration * fps / frameCount : 1
+}
+
+// Map the tracking clock to the original MP4's presentation timestamps.
+// Interpolation retains positions inside a frame when seeking or playing.
+export function originalVideoTimeline(original, frames, fps) {
+  if (!original || !frames.length || frames.length !== original.frameTimes.length) return undefined
+  const trackingTimes = frames.map(frame => frame.time_ms / 1000)
+  if (trackingTimes.some((time, index) => !Number.isFinite(time) || (index > 0 && time <= trackingTimes[index - 1]))) return undefined
+  const trackingEnd = trackingTimes.at(-1) + 1 / fps
+  const {frameTimes, duration} = original
+  return {
+    scale: duration / trackingEnd,
+    toMediaTime: seconds => mapFrameTime(seconds, trackingTimes, trackingEnd, frameTimes, duration),
+    fromMediaTime: seconds => mapFrameTime(seconds, frameTimes, duration, trackingTimes, trackingEnd),
+  }
+}
+
+function mapFrameTime(seconds, from, fromEnd, to, toEnd) {
+  if (seconds <= from[0]) return to[0]
+  if (seconds >= fromEnd) return toEnd
+  let low = 0, high = from.length
+  while (low < high) {
+    const middle = (low + high) >>> 1
+    if (from[middle] <= seconds) low = middle + 1
+    else high = middle
+  }
+  const index = low - 1
+  const fraction = (seconds - from[index]) / ((from[low] ?? fromEnd) - from[index])
+  return to[index] + fraction * ((to[low] ?? toEnd) - to[index])
 }
 
 // Crops can be sampled less often than tracking frames. Avoid showing a stale
@@ -59,14 +105,18 @@ export function visibleTrackBox(track, width, height, scale = 4) {
   }
 }
 
-export function pathAtTime(points, seconds, maxPoints = 1000) {
-  const time = seconds * 1000
+function nextPointIndex(points, timeMS) {
   let low = 0, high = points.length
   while (low < high) {
     const middle = (low + high) >>> 1
-    if (points[middle].time <= time + 0.1) low = middle + 1
+    if (points[middle].time <= timeMS) low = middle + 1
     else high = middle
   }
+  return low
+}
+
+export function pathAtTime(points, seconds, maxPoints = 1000) {
+  const low = nextPointIndex(points, seconds * 1000 + 0.1)
   const count = Math.min(low, maxPoints)
   if (!count) return ''
   if (count === 1) return `${points[0].x},${points[0].y}`

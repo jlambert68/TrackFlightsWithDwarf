@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {frameAtTime, nearestCrop, pathAtTime, selectedTrackAtTime, selectionSeekTime, trackingTimeScale, visibleTrackBox} from '../frontend/src/components/videoOverlay.mjs'
+import {adjacentReplayTimes, adjacentTrackTimes, frameAtTime, nearestCrop, originalVideoTimeline, pathAtTime, replayFrameSeekTime, selectedTrackAtTime, trackingTimeScale, visibleTrackBox} from '../frontend/src/components/videoOverlay.mjs'
 
 const frames = [
   {time_ms: 0, tracks: []},
@@ -9,6 +9,31 @@ const frames = [
   {time_ms: 300, tracks: [{id: 1, x: 30, y: 40}]},
 ]
 const points = [{time: 100, x: 10, y: 20}, {time: 300, x: 30, y: 40}]
+
+test('steps through video frames with no selection or with a single detection', () => {
+  assert.deepEqual(adjacentReplayTimes(frames, [], 0), {previous: undefined, next: 100})
+  assert.deepEqual(adjacentReplayTimes(frames, [], 3), {previous: 200, next: undefined})
+  assert.deepEqual(adjacentReplayTimes(frames, [points[0]], 1), {previous: 0, next: 200})
+  assert.deepEqual(adjacentReplayTimes(frames, points, 1), {previous: undefined, next: 300})
+})
+
+test('seeks inside the requested frame when tracking timestamps are uneven', () => {
+  const uneven = [{time_ms: 0}, {time_ms: 12}, {time_ms: 25}]
+  assert.equal(frameAtTime(uneven, replayFrameSeekTime(uneven, 12, 30)), uneven[1])
+  assert.equal(frameAtTime(uneven, replayFrameSeekTime(uneven, 25, 30)), uneven[2])
+})
+
+test('maps each tracked frame to its original presentation time across a timestamp gap', () => {
+  const timing = {frameTimes: [0, .1, .6, .7], duration: .8}
+  const timeline = originalVideoTimeline(timing, frames, 10)
+  assert.equal(timeline.toMediaTime(.2), .6)
+  assert.equal(timeline.fromMediaTime(.7), .3)
+  assert.equal(timeline.toMediaTime(.4), .8)
+  assert.equal(frameAtTime(frames, timeline.fromMediaTime(.59)), frames[1])
+  assert.equal(frameAtTime(frames, timeline.fromMediaTime(.6)), frames[2])
+  assert.ok(Math.abs(timeline.fromMediaTime(timeline.toMediaTime(.15)) - .15) < 1e-8)
+  assert.equal(originalVideoTimeline(timing, frames.slice(1), 10), undefined)
+})
 
 test('finds the nearest saved crop without displaying stale images', () => {
   const crops = [{frame: 10}, {frame: 20}, {frame: 40}]
@@ -21,27 +46,23 @@ test('finds the nearest saved crop without displaying stale images', () => {
   assert.equal(nearestCrop([], 10, 5), undefined)
 })
 
-test('reveals a newly selected object when it is outside its visible interval', () => {
-  const records = [
-    {time_ms: 0, tracks: []},
-    {time_ms: 266, tracks: [{id: 46}]},
-    {time_ms: 300, tracks: [{id: 46, missed_frames: 1}]},
-    {time_ms: 400, tracks: []},
-  ]
-  assert.equal(selectionSeekTime(records, 46, 0), 0.266)
-  assert.equal(selectionSeekTime(records, 46, 0.266), undefined)
-  assert.equal(selectionSeekTime(records, 46, 0.3), 0.266)
-  assert.equal(selectionSeekTime(records, 46, 0.4), 0.266)
-  assert.equal(selectionSeekTime(records, 99, 0), undefined)
-  assert.equal(selectionSeekTime(records, null, 0), undefined)
-})
-
 test('selects the current recorded frame when playing or seeking', () => {
   assert.equal(frameAtTime(frames, -0.1), undefined)
   assert.equal(frameAtTime(frames, 0.15), frames[1])
   assert.equal(frameAtTime(frames, 0.25), frames[2])
   assert.equal(frameAtTime(frames, 0.3), frames[3])
   assert.equal(frameAtTime(frames, 0.05), frames[0])
+})
+
+test('steps between detections on either side of the current frame', () => {
+  const detections = [...points, {time: 400, x: 31, y: 41}]
+  assert.deepEqual(adjacentTrackTimes(detections, 0), {previous: undefined, next: 100})
+  assert.deepEqual(adjacentTrackTimes(detections, 100), {previous: undefined, next: 300})
+  assert.deepEqual(adjacentTrackTimes(detections, 200), {previous: 100, next: 300})
+  assert.deepEqual(adjacentTrackTimes(detections, 300), {previous: 100, next: 400})
+  assert.deepEqual(adjacentTrackTimes(detections, 400), {previous: 300, next: undefined})
+  assert.deepEqual(adjacentTrackTimes([{time: 0}], 0), {previous: undefined, next: undefined})
+  assert.deepEqual(adjacentTrackTimes([], 100), {previous: undefined, next: undefined})
 })
 
 test('shows only the path already travelled at the current time', () => {

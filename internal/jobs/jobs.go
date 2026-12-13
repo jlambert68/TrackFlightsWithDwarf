@@ -34,22 +34,32 @@ type Manager struct {
 	jobs    map[string]*Job
 	next    uint64
 	running sync.WaitGroup
+	ctx     context.Context
+	cancel  context.CancelFunc
 }
 
-func NewManager() *Manager { return &Manager{jobs: make(map[string]*Job)} }
+func NewManager(ctx context.Context) *Manager {
+	ctx, cancel := context.WithCancel(ctx)
+	return &Manager{jobs: make(map[string]*Job), ctx: ctx, cancel: cancel}
+}
 
 func (m *Manager) Start(kind string, run func(context.Context, func(float64, string)) error) Job {
 	m.mu.Lock()
+	if m.ctx.Err() != nil {
+		m.mu.Unlock()
+		return Job{}
+	}
 	m.next++
 	id := fmt.Sprintf("job-%06d", m.next)
 	now := time.Now().UTC()
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(m.ctx)
 	job := &Job{ID: id, Type: kind, State: Queued, CreatedAt: now, UpdatedAt: now, cancel: cancel}
 	m.jobs[id] = job
 	m.running.Add(1)
 	m.mu.Unlock()
 	go func() {
 		defer m.running.Done()
+		defer cancel()
 		m.update(id, func(j *Job) { j.State = Running })
 		err := run(ctx, func(p float64, msg string) { m.update(id, func(j *Job) { j.Progress = p; j.Message = msg }) })
 		m.update(id, func(j *Job) {
@@ -109,13 +119,9 @@ func (m *Manager) Cancel(id string) bool {
 
 // Shutdown cancels and drains jobs after the server has stopped accepting new work.
 func (m *Manager) Shutdown(ctx context.Context) error {
-	m.mu.RLock()
-	for _, j := range m.jobs {
-		if j.cancel != nil {
-			j.cancel()
-		}
-	}
-	m.mu.RUnlock()
+	m.mu.Lock()
+	m.cancel()
+	m.mu.Unlock()
 
 	done := make(chan struct{})
 	go func() {

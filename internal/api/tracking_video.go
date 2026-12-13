@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -39,7 +38,7 @@ func (s *Server) trackingEventVideo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer input.Close()
-	s.serveTrackingVideo(w, r, input, rootPath+"/"+relativeID+"/tracked.avi", 0, videoSegment{})
+	s.serveTrackingVideo(w, r, input, rootPath+"/"+relativeID+"/tracked.avi", 0, videoSegment{}, originalVideoConversion{})
 }
 
 // openTrackingOriginal only opens an event's saved original or an uploaded
@@ -259,11 +258,34 @@ func (s *Server) trackingOriginalVideo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer input.Close()
-	// Use the recorded tracking FPS for frame-accurate playback even when an
-	// uploaded source has irregular timestamps.
+	if r.URL.Query().Get("direct") == "1" {
+		if !canUseOriginalMP4(sourceKey, segment) {
+			http.NotFound(w, r)
+			return
+		}
+		stat, err := input.Stat()
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "video/mp4")
+		http.ServeContent(w, r, "original.mp4", stat.ModTime(), input)
+		return
+	}
+	fps, conversion := s.originalVideoConversionSettings(id, segment)
+	s.serveTrackingVideo(w, r, input, sourceKey, fps, segment, conversion)
+}
+
+// Use the recorded tracking FPS for frame-accurate playback even when an
+// uploaded source has irregular timestamps.
+func (s *Server) originalVideoConversionSettings(id string, segment videoSegment) (float64, originalVideoConversion) {
 	fps := 0.0
+	conversion := originalVideoConversion{id: id, frames: segment.frames}
 	rootPath, relativeID := s.trackingEventRoot(id)
 	if root, err := os.OpenRoot(rootPath); err == nil {
+		if conversion.frames == 0 {
+			conversion.frames = trackingEventFrameCount(root, relativeID)
+		}
 		if f, err := root.Open(filepath.Join(relativeID, "tracking.json")); err == nil {
 			var header struct {
 				FPS float64 `json:"fps"`
@@ -295,7 +317,54 @@ func (s *Server) trackingOriginalVideo(w http.ResponseWriter, r *http.Request) {
 		}
 		root.Close()
 	}
-	s.serveTrackingVideo(w, r, input, sourceKey, fps, segment)
+	return fps, conversion
+}
+
+func trackingEventFrameCount(root *os.Root, id string) int {
+	file, err := root.Open(filepath.Join(id, "event.json"))
+	if err != nil {
+		return 0
+	}
+	defer file.Close()
+	var summary struct {
+		Frames int `json:"frames"`
+	}
+	if json.NewDecoder(io.LimitReader(file, 1<<20)).Decode(&summary) != nil {
+		return 0
+	}
+	return summary.Frames
+}
+
+func canUseOriginalMP4(source string, segment videoSegment) bool {
+	return segment.frames == 0 && strings.EqualFold(filepath.Ext(source), ".mp4")
+}
+
+func (s *Server) trackingOriginalVideoTiming(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	input, source, segment, err := s.openTrackingOriginal(id)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer input.Close()
+	stat, err := input.Stat()
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	fps, conversion := s.originalVideoConversionSettings(id, segment)
+	if ready, _ := playbackFileReady(s.trackingPlaybackPath(source, stat, fps, segment)); ready {
+		writeJSON(w, http.StatusOK, map[string]bool{"prepared": true})
+		return
+	}
+	var timing *mp4PlaybackTimeline
+	if canUseOriginalMP4(source, segment) {
+		timing = readMP4PlaybackTimeline(input, stat.Size())
+	}
+	if timing != nil && conversion.frames > 0 && conversion.frames != len(timing.FrameTimes) {
+		timing = nil
+	}
+	writeJSON(w, http.StatusOK, timing)
 }
 
 // Decode one original frame for detection review without creating a video.
@@ -306,7 +375,11 @@ func (s *Server) trackingReviewFrame(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid frame timestamp", http.StatusBadRequest)
 		return
 	}
+	thumbnail := query.Get("thumbnail") == "1"
 	filter := "scale=w='min(1600,iw)':h='min(1200,ih)':force_original_aspect_ratio=decrease"
+	if thumbnail {
+		filter = "scale=w='min(128,iw)':h='min(128,ih)':force_original_aspect_ratio=decrease"
+	}
 	imageArgs := []string{"-q:v", "3", "-c:v", "mjpeg"}
 	contentType := "image/jpeg"
 	if query.Has("crop") {
@@ -328,13 +401,29 @@ func (s *Server) trackingReviewFrame(w http.ResponseWriter, r *http.Request) {
 		imageArgs = []string{"-c:v", "png", "-threads", "1"}
 		contentType = "image/png"
 	}
-	input, _, segment, err := s.openTrackingOriginal(r.PathValue("id"))
+	input, source, segment, err := s.openTrackingOriginal(r.PathValue("id"))
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
 	defer input.Close()
-	if segment.frames != 0 {
+	if thumbnail && query.Has("source_frame") {
+		frame, err := strconv.ParseInt(query.Get("source_frame"), 10, 31)
+		if err != nil || frame < 1 || segment.frames > 0 && frame > int64(segment.frames) {
+			http.Error(w, "invalid source frame", http.StatusBadRequest)
+			return
+		}
+		// Tracking uses a fixed frame clock. Seek using the original MP4's
+		// presentation time so irregular frame intervals don't shift the crop.
+		if info, err := input.Stat(); err == nil && strings.EqualFold(filepath.Ext(source), ".mp4") {
+			index := frame - 1 + int64(segment.start)
+			if timeline := readMP4PlaybackTimeline(input, info.Size()); timeline != nil && index < int64(len(timeline.FrameTimes)) {
+				timeMS = int64(timeline.FrameTimes[index] * 1000)
+				segment = videoSegment{}
+			}
+		}
+	}
+	if segment.frames > 0 {
 		http.NotFound(w, r)
 		return
 	}
@@ -347,6 +436,9 @@ func (s *Server) trackingReviewFrame(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		http.Error(w, "could not read the original frame", http.StatusUnprocessableEntity)
 		return
+	}
+	if thumbnail {
+		w.Header().Set("Cache-Control", "private, max-age=3600")
 	}
 	w.Header().Set("Content-Type", contentType)
 	_, _ = w.Write(image)
@@ -370,95 +462,4 @@ func readTrackingStill(ctx context.Context, ffmpeg string, input *os.File, timeM
 		err = io.ErrUnexpectedEOF
 	}
 	return data, err
-}
-
-func (s *Server) serveTrackingVideo(w http.ResponseWriter, r *http.Request, input *os.File, sourceKey string, fps float64, segment videoSegment) {
-	info, err := input.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		http.NotFound(w, r)
-		return
-	}
-	cacheKey := fmt.Sprintf("%s\x00%d\x00%d\x00%.12g", sourceKey, info.Size(), info.ModTime().UnixNano(), fps)
-	if segment.frames > 0 {
-		cacheKey += fmt.Sprintf("\x00%d\x00%d", segment.start, segment.frames)
-	}
-	key := sha256.Sum256([]byte(cacheKey))
-	cacheDir := filepath.Join(s.dataRoot, "tracking-playback")
-	if err := os.MkdirAll(cacheDir, 0750); err != nil {
-		http.Error(w, "cannot prepare video storage", 500)
-		return
-	}
-	cachePath := filepath.Join(cacheDir, fmt.Sprintf("%x.mp4", key))
-
-	ready := func() bool {
-		s.tracking.videoMu.Lock()
-		defer s.tracking.videoMu.Unlock()
-		if r.Context().Err() != nil {
-			return false
-		}
-		if _, err := os.Stat(cachePath); os.IsNotExist(err) {
-			if _, err := exec.LookPath("ffmpeg"); err != nil {
-				http.Error(w, "FFmpeg is required to play AVI recordings", http.StatusServiceUnavailable)
-				return false
-			}
-			temp, err := os.CreateTemp(cacheDir, ".video-*.mp4")
-			if err != nil {
-				http.Error(w, "cannot prepare video", 500)
-				return false
-			}
-			tempPath := temp.Name()
-			if err := temp.Close(); err != nil {
-				os.Remove(tempPath)
-				http.Error(w, "cannot prepare video", 500)
-				return false
-			}
-			defer os.Remove(tempPath)
-			filter := "pad=ceil(iw/2)*2:ceil(ih/2)*2"
-			if segment.frames > 0 {
-				filter = fmt.Sprintf("trim=start_frame=%d:end_frame=%d,%s", segment.start, segment.start+segment.frames, filter)
-			}
-			args := []string{"-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", "/proc/self/fd/3", "-an"}
-			if fps > 0 {
-				if segment.frames > 0 {
-					filter = fmt.Sprintf("trim=start_frame=%d:end_frame=%d,setpts=N/(%.12g*TB),pad=ceil(iw/2)*2:ceil(ih/2)*2", segment.start, segment.start+segment.frames, fps)
-				} else {
-					filter = fmt.Sprintf("setpts=N/(%.12g*TB),%s", fps, filter)
-				}
-				args = append(args, "-r", strconv.FormatFloat(fps, 'g', 12, 64))
-			}
-			args = append(args, "-vf", filter, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", tempPath)
-			cmd := exec.CommandContext(r.Context(), "ffmpeg", args...)
-			cmd.ExtraFiles = []*os.File{input}
-			if err := cmd.Run(); err != nil {
-				if r.Context().Err() == nil {
-					http.Error(w, "could not convert tracked video; check FFmpeg installation", 500)
-				}
-				return false
-			}
-			if err := os.Rename(tempPath, cachePath); err != nil {
-				http.Error(w, "cannot save converted video", 500)
-				return false
-			}
-		} else if err != nil {
-			http.Error(w, "cannot access converted video", 500)
-			return false
-		}
-		return true
-	}()
-	if !ready {
-		return
-	}
-	video, err := os.Open(cachePath)
-	if err != nil {
-		http.Error(w, "cannot open converted video", 500)
-		return
-	}
-	defer video.Close()
-	stat, err := video.Stat()
-	if err != nil || !stat.Mode().IsRegular() {
-		http.Error(w, "cannot open converted video", 500)
-		return
-	}
-	w.Header().Set("Content-Type", "video/mp4")
-	http.ServeContent(w, r, "tracked.mp4", stat.ModTime(), video)
 }

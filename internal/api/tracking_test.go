@@ -178,6 +178,13 @@ func TestTrackingObjectNamesPersistAndStayInsideEvent(t *testing.T) {
 	if cropRes.Code != 200 || !strings.Contains(cropRes.Body.String(), "frame_000010_000001000ms.jpg") {
 		t.Fatalf("crop list: %d %s", cropRes.Code, cropRes.Body.String())
 	}
+	files := httptest.NewRecorder()
+	s.Handler().ServeHTTP(files, httptest.NewRequest(http.MethodGet, "/api/v1/tracking/events/event-one/files", nil))
+	var listing struct{ ObjectThumbnails map[int]string }
+	if files.Code != http.StatusOK || json.Unmarshal(files.Body.Bytes(), &listing) != nil ||
+		listing.ObjectThumbnails[32] != "track_crops/object_0032/frame_000010_000001000ms.jpg" {
+		t.Fatalf("object thumbnails: %d %s", files.Code, files.Body.String())
+	}
 	put := httptest.NewRecorder()
 	s.Handler().ServeHTTP(put, httptest.NewRequest(http.MethodPut, "/api/v1/tracking/events/event-one/names/32", strings.NewReader(`{"name":"Helicopter"}`)))
 	if put.Code != 200 {
