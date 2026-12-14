@@ -13,6 +13,9 @@ import (
 	"strings"
 )
 
+const trackingNamesFile = "track_names.json"
+const sampleTrackingNamesFile = "sample-event.json"
+
 // trackingNames uses the old tracker's per-event JSON format. Sample names
 // live under the data root so the bundled fixture is never modified.
 func (s *Server) trackingNames(w http.ResponseWriter, r *http.Request) {
@@ -60,23 +63,15 @@ func (s *Server) trackingNames(w http.ResponseWriter, r *http.Request) {
 		}
 		defer namesDir.Close()
 	}
-	nameFile := "track_names.json"
+	nameFile := trackingNamesFile
 	if id == sampleEventID {
-		nameFile = "sample-event.json"
+		nameFile = sampleTrackingNamesFile
 	}
 	s.tracking.namesMu.Lock()
 	defer s.tracking.namesMu.Unlock()
-	names := map[string]string{}
-	f, err = namesDir.Open(nameFile)
-	if err == nil {
-		err = json.NewDecoder(io.LimitReader(f, 1<<20)).Decode(&names)
-		f.Close()
-		if err != nil || names == nil {
-			http.Error(w, "invalid saved names", 500)
-			return
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		http.Error(w, "cannot read names", 500)
+	names, err := readTrackingNames(namesDir, nameFile)
+	if err != nil {
+		http.Error(w, err.Error(), 500)
 		return
 	}
 	if r.Method == http.MethodGet {
@@ -114,6 +109,22 @@ func (s *Server) trackingNames(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, names)
+}
+
+func readTrackingNames(root *os.Root, name string) (map[string]string, error) {
+	names := map[string]string{}
+	file, err := root.Open(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return names, nil
+	}
+	if err != nil {
+		return nil, errors.New("cannot read names")
+	}
+	defer file.Close()
+	if err := json.NewDecoder(io.LimitReader(file, 1<<20)).Decode(&names); err != nil || names == nil {
+		return nil, errors.New("invalid saved names")
+	}
+	return names, nil
 }
 
 func writeTrackingJSON(dir *os.Root, name string, data []byte) error {

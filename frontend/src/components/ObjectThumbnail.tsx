@@ -40,12 +40,44 @@ function previewPlacement(anchor: HTMLElement) {
   }
 }
 
+function ObjectPreviewImage({src, alt}: {src: string; alt: string}) {
+  const [failed, setFailed] = useState(false)
+  return failed ? <span>Close-up unavailable</span> : <img src={src} alt={alt} onError={() => setFailed(true)}/>
+}
+
+export function useObjectPreview(src?: string, alt = '') {
+  const [preview, setPreview] = useState<ReturnType<typeof previewPlacement> | null>(null)
+
+  useEffect(() => {
+    if (!preview) return
+    const dismiss = () => setPreview(null)
+    const dismissOnEscape = (event: KeyboardEvent) => { if (event.key === 'Escape') dismiss() }
+    window.addEventListener('scroll', dismiss, {capture: true, passive: true})
+    window.addEventListener('resize', dismiss)
+    window.addEventListener('keydown', dismissOnEscape)
+    return () => {
+      window.removeEventListener('scroll', dismiss, true)
+      window.removeEventListener('resize', dismiss)
+      window.removeEventListener('keydown', dismissOnEscape)
+    }
+  }, [preview])
+
+  return {
+    show: (anchor: HTMLElement) => { if (src) setPreview(previewPlacement(anchor)) },
+    hide: () => setPreview(null),
+    popup: preview && src && createPortal(
+      <span className="object-thumbnail-preview" style={preview} aria-hidden={alt ? undefined : true}>
+        <ObjectPreviewImage key={src} src={src} alt={alt}/>
+      </span>, document.body),
+  }
+}
+
 export const ObjectThumbnail = memo(function ObjectThumbnail({src}: {src?: string}) {
   const element = useRef<HTMLSpanElement>(null)
   const [visible, setVisible] = useState(false)
   const [failedSource, setFailedSource] = useState<string>()
-  const [preview, setPreview] = useState<ReturnType<typeof previewPlacement> | null>(null)
   const imageURL = visible && src !== failedSource ? src : undefined
+  const preview = useObjectPreview(src !== failedSource ? src : undefined)
 
   useEffect(() => {
     const target = element.current
@@ -72,31 +104,14 @@ export const ObjectThumbnail = memo(function ObjectThumbnail({src}: {src?: strin
     }
   }, [src, visible])
 
-  useEffect(() => {
-    if (!preview) return
-    const dismiss = () => setPreview(null)
-    const dismissOnEscape = (event: KeyboardEvent) => { if (event.key === 'Escape') dismiss() }
-    window.addEventListener('scroll', dismiss, {capture: true, passive: true})
-    window.addEventListener('resize', dismiss)
-    window.addEventListener('keydown', dismissOnEscape)
-    return () => {
-      window.removeEventListener('scroll', dismiss, true)
-      window.removeEventListener('resize', dismiss)
-      window.removeEventListener('keydown', dismissOnEscape)
-    }
-  }, [preview])
-
   return <>
     <span ref={element} className="object-thumbnail" aria-hidden="true"
       onPointerEnter={event => {
-        if (src && event.pointerType !== 'touch') setPreview(previewPlacement(event.currentTarget))
+        if (event.pointerType !== 'touch') preview.show(event.currentTarget)
       }}
-      onPointerLeave={() => setPreview(null)}>
+      onPointerLeave={preview.hide}>
       {imageURL && <img key={imageURL} src={imageURL} alt="" decoding="async" onError={() => setFailedSource(imageURL)}/>}
     </span>
-    {preview && imageURL && createPortal(
-      <span className="object-thumbnail-preview" style={preview} aria-hidden="true">
-        <img src={imageURL} alt=""/>
-      </span>, document.body)}
+    {preview.popup}
   </>
 })

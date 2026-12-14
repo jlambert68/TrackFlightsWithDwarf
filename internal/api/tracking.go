@@ -553,6 +553,10 @@ func (s *Server) trackingEventFiles(w http.ResponseWriter, r *http.Request) {
 
 var objectCropName = regexp.MustCompile(`^frame_[0-9]+_[0-9]+ms\.jpe?g$`)
 
+func trackingObjectCropDir(track int) string {
+	return fmt.Sprintf("track_crops/object_%04d", track)
+}
+
 func (s *Server) trackingObjectCrops(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	track, err := strconv.Atoi(r.PathValue("track"))
@@ -567,8 +571,8 @@ func (s *Server) trackingObjectCrops(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer root.Close()
-	dir := filepath.Join(relativeID, "track_crops", fmt.Sprintf("object_%04d", track))
-	f, err := root.Open(dir)
+	dir := trackingObjectCropDir(track)
+	f, err := root.Open(filepath.Join(relativeID, dir))
 	if os.IsNotExist(err) {
 		writeJSON(w, 200, map[string]any{"items": []string{}})
 		return
@@ -586,7 +590,7 @@ func (s *Server) trackingObjectCrops(w http.ResponseWriter, r *http.Request) {
 	items := make([]string, 0, len(entries))
 	for _, entry := range entries {
 		if entry.Type().IsRegular() && objectCropName.MatchString(entry.Name()) {
-			items = append(items, filepath.ToSlash(filepath.Join("track_crops", fmt.Sprintf("object_%04d", track), entry.Name())))
+			items = append(items, dir+"/"+entry.Name())
 		}
 	}
 	sort.Strings(items)

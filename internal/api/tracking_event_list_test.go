@@ -14,10 +14,11 @@ func TestTrackingEventsSummarizeVideoContents(t *testing.T) {
 	root := s.trackingEventsRoot()
 	write := func(event, file, content string) {
 		t.Helper()
-		if err := os.MkdirAll(filepath.Join(root, event), 0750); err != nil {
+		path := filepath.Join(root, event, file)
+		if err := os.MkdirAll(filepath.Dir(path), 0750); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(root, event, file), []byte(content), 0640); err != nil {
+		if err := os.WriteFile(path, []byte(content), 0640); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -32,6 +33,16 @@ func TestTrackingEventsSummarizeVideoContents(t *testing.T) {
 	write("session-empty", "event.json", `{"type":"tracking_session","frames":31,"no_tracks":true}`)
 	write("session-missing", "event.json", `{"type":"tracking_session","frames":20,"untracked_detection_frames":3}`)
 	write("event-clip", "event.json", `{"duration_seconds":3.2,"unique_objects":4}`)
+	write("event-clip", trackingNamesFile, `{"2":"Cylinder","7":"Cylinder","8":" ","9":"Legacy name"}`)
+	write("event-clip", "tracking.json", `{"width":320,"height":180,"fps":10,"frames":[
+		{"source_frame":21,"time_ms":0,"tracks":[{"id":7},{"id":2,"missed_frames":1}]},
+		{"source_frame":22,"time_ms":100,"tracks":[{"id":7},{"id":2,"box_x":10,"box_y":20,"box_width":6,"box_height":8}]},
+		{"source_frame":23,"time_ms":200,"tracks":[{"id":7,"missed_frames":1},{"id":8}]},
+		{"source_frame":24,"time_ms":300,"tracks":[{"id":2}]},
+		{"source_frame":25,"time_ms":400,"tracks":[{"id":2,"missed_frames":1}]}
+	]}`)
+	crop := "track_crops/object_0007/frame_000021_000000000ms.jpg"
+	write("event-clip", crop, "saved crop")
 
 	list := func() map[string]trackingEventListItem {
 		t.Helper()
@@ -65,15 +76,39 @@ func TestTrackingEventsSummarizeVideoContents(t *testing.T) {
 	if clip.TrackedObjects == nil || *clip.TrackedObjects != 4 || clip.DurationSeconds == nil || *clip.DurationSeconds != 3.2 {
 		t.Fatalf("clip result: %+v", clip)
 	}
+	if len(clip.NamedObjects) != 3 {
+		t.Fatalf("named objects: %+v", clip.NamedObjects)
+	}
+	saved, generated, legacyName := clip.NamedObjects[0], clip.NamedObjects[1], clip.NamedObjects[2]
+	if saved.ID != 7 || saved.Name != "Cylinder" || saved.StartTimeMS == nil || *saved.StartTimeMS != 0 ||
+		saved.DurationSeconds == nil || *saved.DurationSeconds != .2 || saved.ThumbnailPath != crop || saved.Preview != nil {
+		t.Fatalf("named object with a saved crop: %+v", saved)
+	}
+	expectedPreview := trackingObjectPreview{
+		SourceFrame: 2, FrameWidth: 320, FrameHeight: 180, Box: trackedFrameBox{X: 10, Y: 20, Width: 6, Height: 8},
+	}
+	if generated.ID != 2 || generated.Name != "Cylinder" || generated.StartTimeMS == nil || *generated.StartTimeMS != 100 ||
+		generated.DurationSeconds == nil || *generated.DurationSeconds != .3 || generated.Preview == nil || *generated.Preview != expectedPreview {
+		t.Fatalf("named object with a frame preview: %+v", generated)
+	}
+	if legacyName.ID != 9 || legacyName.Name != "Legacy name" || legacyName.StartTimeMS != nil || legacyName.DurationSeconds != nil {
+		t.Fatalf("named object without tracking metadata: %+v", legacyName)
+	}
 
 	write("session-legacy", "updated.json", `{"fps":10,"frames":[{"tracks":[{"id":20}]},{},{},{}]}`)
 	if err := os.Rename(filepath.Join(root, "session-legacy", "updated.json"), filepath.Join(root, "session-legacy", "tracking.json")); err != nil {
 		t.Fatal(err)
 	}
 	write("session-legacy", savedDetectionsFile, `{"2":{"source_frame":4}}`)
-	updated := list()["session-legacy"]
+	write("event-clip", trackingNamesFile, `{"2":"Renamed"}`)
+	items = list()
+	updated := items["session-legacy"]
 	if updated.TrackedObjects == nil || *updated.TrackedObjects != 1 || updated.SavedObjects == nil || *updated.SavedObjects != 1 ||
 		updated.DurationSeconds == nil || *updated.DurationSeconds != .4 {
 		t.Fatalf("updated result: %+v", updated)
+	}
+	renamed := items["event-clip"].NamedObjects
+	if len(renamed) != 1 || renamed[0].Name != "Renamed" || renamed[0].StartTimeMS == nil || *renamed[0].StartTimeMS != 100 {
+		t.Fatalf("updated named objects: %+v", renamed)
 	}
 }

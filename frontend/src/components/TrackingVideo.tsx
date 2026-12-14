@@ -9,11 +9,18 @@ import { ReplayVideoPane } from './ReplayVideoPane'
 import { ObjectSelect } from './ObjectSelect'
 import type { ObjectOption } from './ObjectSelect'
 
-type Props = {trackedURL?: string; originalURL?: string; trackedNeedsConversion: boolean; showTargetBoxes: boolean; frames: VideoFrame[]; fps: number; selected: number | null; points: OverlayPoint[]; name: string; sourceWidth: number; sourceHeight: number; objectOptions: ObjectOption[]; onSelectObject: (id: number | null) => void; onTimeChange: (time: number) => void; onPlayingChange: (playing: boolean) => void; onDurationChange: (duration: number) => void; onReadyChange: (ready: boolean) => void}
+type Props = {trackedURL?: string; originalURL?: string; trackedNeedsConversion: boolean; showTargetBoxes: boolean; frames: VideoFrame[]; fps: number; selected: number | null; points: OverlayPoint[]; name: string; sourceWidth: number; sourceHeight: number; objectOptions: ObjectOption[]; onSelectObject: (id: number | null) => void; namedObjectNavigation?: {previous?: () => void; next?: () => void}; onTimeChange: (time: number) => void; onPlayingChange: (playing: boolean) => void; onDurationChange: (duration: number) => void; onReadyChange: (ready: boolean) => void}
 type OverlayMode = 'off' | 'selected' | 'all'
 type OriginalPlaybackInfo = OriginalVideoTiming | {prepared: true}
 type FrameLoop = PlaybackLoop & {firstFrame: number; lastSourceFrame: number}
-export type TrackingVideoHandle = {play: () => void; pause: () => void; seek: (time: number) => void; seekFrame: (timeMS: number) => void}
+export type TrackingVideoHandle = {
+  play: () => void
+  pause: () => void
+  seek: (time: number) => void
+  seekFrame: (timeMS: number) => void
+  setPlaybackSpeed: (rate: number) => void
+  showObjectAtFrame: (timeMS: number, revealReplay: boolean) => void
+}
 type OverlaySettings = {overlayBoxScale: number; overlayBoxThickness: number; overlayPathThickness: number}
 type AppSettings = {tracking: Partial<OverlaySettings> & Record<string, unknown>; [key: string]: unknown}
 const overlayDefaults: OverlaySettings = {overlayBoxScale: 4, overlayBoxThickness: 1.5, overlayPathThickness: 1}
@@ -27,7 +34,7 @@ const loadedVideoInfo = (video: HTMLVideoElement) => ({
   loaded: true, failed: false, duration: video.duration, width: video.videoWidth, height: video.videoHeight,
 })
 
-export const TrackingVideo = forwardRef<TrackingVideoHandle, Props>(function TrackingVideo({trackedURL, originalURL, trackedNeedsConversion, showTargetBoxes, frames, fps, selected, points, name, sourceWidth, sourceHeight, objectOptions, onSelectObject, onTimeChange, onPlayingChange, onDurationChange, onReadyChange}, ref) {
+export const TrackingVideo = forwardRef<TrackingVideoHandle, Props>(function TrackingVideo({trackedURL, originalURL, trackedNeedsConversion, showTargetBoxes, frames, fps, selected, points, name, sourceWidth, sourceHeight, objectOptions, onSelectObject, namedObjectNavigation, onTimeChange, onPlayingChange, onDurationChange, onReadyChange}, ref) {
   const replay = useRef<HTMLElement>(null)
   const tracked = useRef<HTMLVideoElement>(null)
   const original = useRef<HTMLVideoElement>(null)
@@ -52,7 +59,11 @@ export const TrackingVideo = forwardRef<TrackingVideoHandle, Props>(function Tra
   }, [timeScale])
   const [speed, setSpeed] = useState(1)
   const speedRef = useRef(speed)
-  speedRef.current = speed
+  const setPlaybackSpeed = useCallback((rate: number) => {
+    speedRef.current = rate
+    setSpeed(rate)
+    controller.current?.setRate(rate)
+  }, [])
   const [time, setTime] = useState(0)
   const timeRef = useRef(0)
   const [loopCount, setLoopCount] = useState('30')
@@ -224,7 +235,16 @@ export const TrackingVideo = forwardRef<TrackingVideoHandle, Props>(function Tra
     pause: () => controller.current?.pause(),
     seek: seekReplay,
     seekFrame: timeMS => seekToTrackFrame(timeMS, false),
-  }), [seekReplay, seekToTrackFrame])
+    setPlaybackSpeed,
+    showObjectAtFrame: (timeMS, revealReplay) => {
+      setOverlayMode('selected')
+      seekToTrackFrame(timeMS)
+      if (revealReplay) {
+        replay.current?.focus({preventScroll: true})
+        replay.current?.scrollIntoView({block: 'start'})
+      }
+    },
+  }), [seekReplay, seekToTrackFrame, setPlaybackSpeed])
   const {previous, next} = adjacentReplayTimes(frames, points, currentIndex)
   const frameStepsAtPlaybackPosition = useCallback(() => adjacentReplayTimes(frames, points, frameIndexAtTime(frames, timeRef.current)), [frames, points])
   const first = points[0]?.time
@@ -324,6 +344,10 @@ export const TrackingVideo = forwardRef<TrackingVideoHandle, Props>(function Tra
   return <section ref={replay} tabIndex={0} className="video-comparison" aria-label="Tracked and original videos">
     <div className="video-overlay-controls">
       <ObjectSelect label="Selected object" options={objectOptions} value={selected} onChange={onSelectObject}/>
+      {namedObjectNavigation && <div className="named-object-navigation" role="group" aria-label="Named object navigation">
+        <button type="button" disabled={!namedObjectNavigation.previous} onClick={namedObjectNavigation.previous}>Previous named object</button>
+        <button type="button" disabled={!namedObjectNavigation.next} onClick={namedObjectNavigation.next}>Next named object</button>
+      </div>}
       <label className="original-overlay-option">Original video overlay <select value={overlayMode} disabled={!originalURL || !showTargetBoxes} onChange={e => setOverlayMode(e.target.value as OverlayMode)}>
         <option value="off">Off</option>
         <option value="selected">Selected object</option>
@@ -376,11 +400,7 @@ export const TrackingVideo = forwardRef<TrackingVideoHandle, Props>(function Tra
     </div>
     <div className="video-comparison-controls">
       <button type="button" disabled={!ready} onClick={togglePlayback}>{playing ? 'Pause' : 'Play'}</button>
-      <label>Playback speed <select value={speed} onChange={event => {
-        const rate = Number(event.currentTarget.value)
-        setSpeed(rate)
-        controller.current?.setRate(rate)
-      }}>
+      <label>Playback speed <select value={speed} onChange={event => setPlaybackSpeed(Number(event.currentTarget.value))}>
         <option value={1}>1×</option>
         <option value={0.5}>1/2×</option>
         <option value={0.25}>1/4×</option>

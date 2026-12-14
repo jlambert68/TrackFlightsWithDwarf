@@ -1,7 +1,22 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import './objectTracking.css'
-import { TrackedObjects } from './TrackedObjects'
+import { objectCropURL, useObjectPreview } from './ObjectThumbnail'
+import { formatTimestamp, TrackedObjects } from './TrackedObjects'
 import { UntrackedDetections } from './UntrackedDetections'
+
+type NamedTrackingObject = {
+  id: number
+  name: string
+  startTimeMs?: number
+  durationSeconds?: number
+  thumbnailPath?: string
+  preview?: {
+    sourceFrame?: number
+    frameWidth: number
+    frameHeight: number
+    box: {box_x: number; box_y: number; box_width: number; box_height: number}
+  }
+}
 
 type TrackingEvent = {
   id: string
@@ -17,6 +32,7 @@ type TrackingEvent = {
   trackedObjects?: number
   durationSeconds?: number
   savedObjects?: number
+  namedObjects?: NamedTrackingObject[]
 }
 type EventFiles = {items: string[]; originalAvailable?: boolean; objectThumbnails?: Record<string, string>}
 const emptyEventFiles = {items: [] as string[], originalAvailable: false, objectThumbnails: {}}
@@ -26,6 +42,8 @@ const eventDate = (event: TrackingEvent) => event.summary?.created_at || event.s
 const formatCount = (value?: number) => value?.toLocaleString() ?? '—'
 const dateFormat = new Intl.DateTimeFormat(undefined, {dateStyle: 'medium', timeStyle: 'short'})
 const textOrder = new Intl.Collator(undefined, {numeric: true, sensitivity: 'base'})
+const eventBaseURL = (eventID: string) => `/api/v1/tracking/events/${encodeURIComponent(eventID)}`
+const eventFileURL = (eventID: string, path: string) => `${eventBaseURL(eventID)}/files/${path.split('/').map(encodeURIComponent).join('/')}`
 
 function eventTimestamp(event: TrackingEvent) {
   const timestamp = Date.parse(eventDate(event) ?? '')
@@ -58,6 +76,7 @@ const columns = {
   duration: {label: 'Length', value: event => event.durationSeconds, initialDirection: 'descending'},
   result: {label: 'Tracking result', value: trackingResult, initialDirection: 'ascending'},
   tracked: {label: 'Tracked objects', value: event => event.trackedObjects, initialDirection: 'descending', alignCount: true},
+  named: {label: 'Named objects', value: event => event.namedObjects?.length ?? 0, initialDirection: 'descending'},
   untracked: {label: 'Frames with untracked detections', value: event => event.summary?.untracked_detection_frames, initialDirection: 'descending', alignCount: true},
   saved: {label: 'Saved objects', value: event => event.savedObjects, initialDirection: 'descending', alignCount: true},
 } satisfies Record<string, SortColumn>
@@ -71,15 +90,41 @@ function compareSortValues(a: SortValue, b: SortValue, direction: SortDirection)
   return direction === 'ascending' ? order : -order
 }
 
+function NamedObject({eventID, object, onOpen}: {eventID: string; object: NamedTrackingObject; onOpen: (eventID: string, trackID: number) => void}) {
+  const {name, startTimeMs, durationSeconds, thumbnailPath, preview: frame} = object
+  let thumbnail = thumbnailPath ? eventFileURL(eventID, thumbnailPath) : undefined
+  if (!thumbnail && frame && startTimeMs !== undefined) {
+    const url = `${eventBaseURL(eventID)}/review-frame?time_ms=${startTimeMs}&thumbnail=1`
+    const sourceFrame = frame.sourceFrame ? `&source_frame=${frame.sourceFrame}` : ''
+    const {box_x: x, box_y: y, box_width: width, box_height: height} = frame.box
+    thumbnail = objectCropURL(url + sourceFrame, {x, y, width, height}, {width: frame.frameWidth, height: frame.frameHeight}, 50)
+  }
+  const preview = useObjectPreview(thumbnail, `Close-up of ${name}`)
+  return <>
+    <button type="button" className={thumbnail ? 'tracking-event-object-preview' : undefined}
+      onClick={() => { preview.hide(); onOpen(eventID, object.id) }}
+      onFocus={event => preview.show(event.currentTarget)} onBlur={preview.hide}
+      onPointerEnter={event => { if (event.pointerType !== 'touch') preview.show(event.currentTarget) }}
+      onPointerLeave={preview.hide}>{name}</button>
+    {startTimeMs !== undefined && <> <span className="tracking-event-object-time">
+      ({formatTimestamp(startTimeMs)}{durationSeconds !== undefined && ` · ${durationSeconds.toFixed(3)} s`})
+    </span></>}
+    {preview.popup}
+  </>
+}
+
 export function TrackingEvents() {
   const [events, setEvents] = useState<TrackingEvent[]>([])
   const [sort, setSort] = useState<{key: SortKey; direction: SortDirection}>({key: 'date', direction: 'descending'})
   const [onlyUntracked, setOnlyUntracked] = useState(false)
   const tableRegion = useRef<HTMLDivElement>(null)
-  const [selectedID, setSelectedID] = useState('')
+  const replayDetails = useRef<HTMLElement>(null)
+  const [selection, setSelection] = useState<{eventID: string; jump?: {trackID: number}}>()
+  const selectedID = selection?.eventID ?? ''
+  const jump = selection?.jump
   const [eventFiles, setEventFiles] = useState<{id: string; details: EventFiles}>()
-  const {items: files, originalAvailable = false, objectThumbnails = emptyEventFiles.objectThumbnails} =
-    eventFiles?.id === selectedID ? eventFiles.details : emptyEventFiles
+  const details = eventFiles?.id === selectedID ? eventFiles.details : undefined
+  const {items: files, originalAvailable = false, objectThumbnails = emptyEventFiles.objectThumbnails} = details ?? emptyEventFiles
   const [error, setError] = useState('')
   const [filesError, setFilesError] = useState('')
   const [loading, setLoading] = useState(true)
@@ -94,6 +139,14 @@ export function TrackingEvents() {
   const selected = visibleEvents.find(event => event.id === selectedID)
   const noTracks = selected?.summary?.no_tracks === true
   const reviewFrames = selected?.summary?.untracked_detection_frames ?? 0
+
+  function openNamedObject(eventID: string, trackID: number) {
+    setSelection({eventID, jump: {trackID}})
+  }
+
+  useEffect(() => {
+    if (jump) replayDetails.current?.scrollIntoView({block: 'start'})
+  }, [jump])
 
   function sortBy(key: SortKey) {
     setSort(current => {
@@ -138,7 +191,8 @@ export function TrackingEvents() {
     return () => controller.abort()
   }, [selectedID])
 
-  const fileURL = useCallback((path: string) => `/api/v1/tracking/events/${encodeURIComponent(selectedID)}/files/${path.split('/').map(encodeURIComponent).join('/')}`, [selectedID])
+  const fileURL = useCallback((path: string) => eventFileURL(selectedID, path), [selectedID])
+  const refreshAfterNameChange = useCallback(() => { void refresh() }, [refresh])
   const crop = files.find(file => /\.(jpg|png)$/i.test(file))
   const video = files.find(file => file === 'tracked.mp4') ?? files.find(file => file === 'tracked.avi')
   const trackedURL = video === 'tracked.avi' ? `/api/v1/tracking/events/${encodeURIComponent(selectedID)}/video` : video ? fileURL(video) : undefined
@@ -172,7 +226,7 @@ export function TrackingEvents() {
           const frames = event.summary?.frames
           return <tr key={event.id} className={current ? 'selected' : undefined}>
             <th scope="row">
-              <button type="button" aria-current={current ? 'true' : undefined} onClick={() => setSelectedID(event.id)}>
+              <button type="button" aria-current={current ? 'true' : undefined} onClick={() => setSelection({eventID: event.id})}>
                 {eventName(event)}
               </button>
               {event.summary?.source && <small>{event.id}</small>}
@@ -181,20 +235,23 @@ export function TrackingEvents() {
             <td>{formatDuration(event.durationSeconds)}{frames !== undefined && <small>{formatCount(frames)} frames</small>}</td>
             <td>{trackingResult(event) ?? '—'}</td>
             <td className="tracking-event-count">{formatCount(event.trackedObjects)}</td>
+            <td className="tracking-event-named-objects">{event.namedObjects?.length ? event.namedObjects.map((object, index) =>
+              <Fragment key={object.id}>{index > 0 && ', '}<NamedObject eventID={event.id} object={object} onOpen={openNamedObject}/></Fragment>) : '—'}</td>
             <td className="tracking-event-count">{formatCount(event.summary?.untracked_detection_frames)}</td>
             <td className="tracking-event-count">{formatCount(event.savedObjects)}</td>
           </tr>
         })}</tbody>
       </table>
     </div>}
-    {selected && <section>
+    {selected && <section ref={replayDetails}>
       <h3>{noTracks || reviewFrames > 0 ? selected.summary?.source ?? selected.id : selected.id}</h3>
       {originalAvailable && (reviewFrames > 0 || !noTracks && hasTrackingPlayback) &&
         <p><label><input type="checkbox" checked={showTargetBoxes} onChange={event => setShowTargetBoxes(event.currentTarget.checked)}/> Show target boxes</label></p>}
       {noTracks ? <p>No moving objects tracked.</p> : <>
         {video && <p><a href={fileURL(video)} download={video}>Download tracked video ({video === 'tracked.avi' ? 'AVI' : 'MP4'})</a></p>}
         {crop && <img className="tracking-crop" src={fileURL(crop)} alt="Tracked object crop"/>}
-        {hasTrackingPlayback && <TrackedObjects key={selectedID} eventID={selectedID} files={files} fileURL={fileURL} objectThumbnails={objectThumbnails} trackedURL={trackedURL} originalURL={originalURL} trackedNeedsConversion={video === 'tracked.avi'} showTargetBoxes={showTargetBoxes}/>}
+        {!details && !filesError && <p className="muted" role="status">Loading video details…</p>}
+        {details && hasTrackingPlayback && <TrackedObjects key={selectedID} eventID={selectedID} files={files} fileURL={fileURL} objectThumbnails={objectThumbnails} trackedURL={trackedURL} originalURL={originalURL} trackedNeedsConversion={video === 'tracked.avi'} showTargetBoxes={showTargetBoxes} onShowTargetBoxesChange={setShowTargetBoxes} onNamesChanged={refreshAfterNameChange} objectJump={jump}/>}
       </>}
       {reviewFrames > 0 && <UntrackedDetections key={selected.id} eventID={selected.id} frameCount={reviewFrames} originalAvailable={originalAvailable} showBoxes={showTargetBoxes}/>}
       <details><summary>Event details</summary><pre>{JSON.stringify(selected.summary, null, 2)}</pre></details>
