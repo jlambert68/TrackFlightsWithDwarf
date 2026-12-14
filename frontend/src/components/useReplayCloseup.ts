@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { RefObject } from 'react'
-import { selectedTrackAtTime } from './videoOverlay.mjs'
-import type { VideoFrame } from './videoOverlay.mjs'
+import { detectedReplayTrack, frameAtTime } from './videoOverlay.mjs'
+import type { TrackContinuation, VideoFrame } from './videoOverlay.mjs'
 
 type FrameSize = {width: number; height: number}
 type Crop = {x: number; y: number; size: number; frameWidth: number; frameHeight: number; following: boolean}
@@ -11,24 +11,26 @@ type Props = {
   frames: VideoFrame[]
   fromMediaTime: (video: HTMLVideoElement, seconds: number) => number
   selected: number | null
+  continuation?: TrackContinuation
   sourceSize: FrameSize
   size: number
 }
 
-export function useReplayCloseup({video, url, frames, fromMediaTime, selected, sourceSize: {width, height}, size}: Props) {
+export function useReplayCloseup({video, url, frames, fromMediaTime, selected, continuation, sourceSize: {width, height}, size}: Props) {
   const canvas = useRef<HTMLCanvasElement>(null)
   const center = useRef<{x: number; y: number} | null>(null)
-  const presented = useRef<{video: HTMLVideoElement; time: number} | null>(null)
-  const [crop, setCrop] = useState<Crop | null>(null)
+  const presented = useRef<{video: HTMLVideoElement; url: string; time: number} | null>(null)
+  const [snapshot, setSnapshot] = useState<{url: string; frame?: VideoFrame; crop: Crop}>()
+  const currentSnapshot = snapshot?.url === url ? snapshot : undefined
+  const {crop, frame} = currentSnapshot ?? {}
 
   const paint = useCallback((media: HTMLVideoElement, mediaTime: number) => {
-    const context = canvas.current?.getContext('2d')
-    if (!context || media.readyState < 2 || media.seeking || media.error || !media.videoWidth || !media.videoHeight) return
+    if (!url || media.readyState < 2 || media.seeking || media.error || !media.videoWidth || !media.videoHeight) return
     const frameWidth = width || media.videoWidth
     const frameHeight = height || media.videoHeight
-    const time = fromMediaTime(media, mediaTime)
-    const track = selectedTrackAtTime(frames, selected, time)
-    const following = !!track && !track.missed_frames && track.box_width > 0 && track.box_height > 0 &&
+    const frame = frameAtTime(frames, fromMediaTime(media, mediaTime))
+    const track = detectedReplayTrack(frame, selected, continuation)
+    const following = !!track && track.box_width > 0 && track.box_height > 0 &&
       [track.box_x, track.box_y, track.box_width, track.box_height].every(Number.isFinite)
     const point = following ? {x: track.box_x + track.box_width / 2, y: track.box_y + track.box_height / 2} :
       {x: (center.current?.x ?? 0.5) * frameWidth, y: (center.current?.y ?? 0.5) * frameHeight}
@@ -37,26 +39,31 @@ export function useReplayCloseup({video, url, frames, fromMediaTime, selected, s
     const y = Math.max(0, Math.min(frameHeight - side, Math.round(point.y - side / 2)))
     const scaleX = media.videoWidth / frameWidth
     const scaleY = media.videoHeight / frameHeight
-    presented.current = {video: media, time: mediaTime}
+    presented.current = {video: media, url, time: mediaTime}
     center.current = {x: (x + side / 2) / frameWidth, y: (y + side / 2) / frameHeight}
-    context.imageSmoothingEnabled = false
-    context.drawImage(media, x * scaleX, y * scaleY, side * scaleX, side * scaleY, 0, 0, size, size)
-    setCrop(current => current?.x === x && current.y === y && current.size === side &&
-      current.frameWidth === frameWidth && current.frameHeight === frameHeight && current.following === following ?
-      current : {x, y, size: side, frameWidth, frameHeight, following})
-  }, [width, height, size, frames, fromMediaTime, selected])
+    const context = canvas.current?.getContext('2d')
+    if (context) {
+      context.imageSmoothingEnabled = false
+      context.drawImage(media, x * scaleX, y * scaleY, side * scaleX, side * scaleY, 0, 0, size, size)
+    }
+    // Keep the crop outline and overlay on the frame that supplied the pixels.
+    setSnapshot(current => current?.url === url && current.frame === frame &&
+      current.crop.x === x && current.crop.y === y && current.crop.size === side &&
+      current.crop.frameWidth === frameWidth && current.crop.frameHeight === frameHeight && current.crop.following === following ?
+      current : {url, frame, crop: {x, y, size: side, frameWidth, frameHeight, following}})
+  }, [width, height, size, frames, fromMediaTime, selected, continuation, url])
 
   useEffect(() => {
     const media = video.current
     if (!url || !media) {
       canvas.current?.getContext('2d')?.clearRect(0, 0, size, size)
-      setCrop(null)
+      setSnapshot(undefined)
       return
     }
     const paintCurrent = () => paint(media, media.currentTime)
     media.addEventListener('loadeddata', paintCurrent)
     media.addEventListener('seeked', paintCurrent)
-    paint(media, presented.current?.video === media ? presented.current.time : media.currentTime)
+    paint(media, presented.current?.video === media && presented.current.url === url ? presented.current.time : media.currentTime)
     let request: number
     let cancel: () => void
     if (typeof media.requestVideoFrameCallback === 'function') {
@@ -68,7 +75,7 @@ export function useReplayCloseup({video, url, frames, fromMediaTime, selected, s
       cancel = () => media.cancelVideoFrameCallback(request)
     } else {
       const update = () => {
-        if (presented.current?.video !== media || presented.current.time !== media.currentTime) paintCurrent()
+        if (presented.current?.video !== media || presented.current.url !== url || presented.current.time !== media.currentTime) paintCurrent()
         request = requestAnimationFrame(update)
       }
       request = requestAnimationFrame(update)
@@ -85,9 +92,9 @@ export function useReplayCloseup({video, url, frames, fromMediaTime, selected, s
     const media = video.current
     if (!media || media.error || media.seeking || !crop || crop.following) return false
     center.current = {x: x / crop.frameWidth, y: y / crop.frameHeight}
-    paint(media, presented.current?.video === media ? presented.current.time : media.currentTime)
+    paint(media, presented.current?.video === media && presented.current.url === url ? presented.current.time : media.currentTime)
     return true
-  }, [video, crop, paint])
+  }, [video, crop, paint, url])
 
   const move = useCallback((dx: number, dy: number) => {
     if (!crop) return false
@@ -95,5 +102,5 @@ export function useReplayCloseup({video, url, frames, fromMediaTime, selected, s
     return position(crop.x + crop.size / 2 + dx * step, crop.y + crop.size / 2 + dy * step)
   }, [crop, position])
 
-  return {canvas, crop, move, position}
+  return {canvas, crop, frame, move, position}
 }

@@ -70,6 +70,27 @@ func TestTrackingDirectOriginalPlayback(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(s.dataRoot, "tracking-playback")); !os.IsNotExist(err) {
 		t.Fatalf("direct playback created a conversion cache: %v", err)
 	}
+	stat, err := os.Stat(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := s.trackingPlaybackPath(file, stat, 0, videoSegment{})
+	if err := os.MkdirAll(filepath.Dir(cache), 0750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cache, before, 0640); err != nil {
+		t.Fatal(err)
+	}
+	timing = httptest.NewRecorder()
+	handler.ServeHTTP(timing, httptest.NewRequest(http.MethodGet, route+"-timing", nil))
+	var prepared struct {
+		Prepared bool `json:"prepared"`
+		mp4PlaybackTimeline
+	}
+	if timing.Code != http.StatusOK || json.Unmarshal(timing.Body.Bytes(), &prepared) != nil ||
+		!prepared.Prepared || len(prepared.FrameTimes) != 10 || prepared.FrameTimes[4] != .6 {
+		t.Fatalf("prepared playback lost the cached frame timestamps: %d %s", timing.Code, timing.Body.String())
+	}
 }
 
 func TestTrackingAVIPlaybackAndDownload(t *testing.T) {

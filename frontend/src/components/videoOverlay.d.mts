@@ -1,9 +1,12 @@
 export type VideoTrack = {id: number; x: number; y: number; box_x: number; box_y: number; box_width: number; box_height: number; missed_frames?: number}
 export type VideoFrame = {source_frame?: number; time_ms: number; tracks: VideoTrack[]}
 export type OverlayPoint = {x: number; y: number; time: number}
+export type TrackContinuation = {id: number; after: number}
 export function frameAtTime(frames: VideoFrame[], seconds: number): VideoFrame | undefined
 export function frameIndexAtTime(frames: VideoFrame[], seconds: number): number
 export function selectedTrackAtTime(frames: VideoFrame[], selected: number | null, seconds: number): VideoTrack | undefined
+export function detectedReplayTrack(frame: VideoFrame | undefined, selected: number | null, continuation?: TrackContinuation): VideoTrack | undefined
+export function replayTrackContinuation(objects: ReadonlyMap<number, readonly {time: number; track: VideoTrack}[]>, names: Record<string, string>, selected: number | null): TrackContinuation | undefined
 export function adjacentTrackTimes(points: OverlayPoint[], timeMS: number): {previous?: number; next?: number}
 export function adjacentReplayTimes(frames: VideoFrame[], points: OverlayPoint[], frameIndex: number): {previous?: number; next?: number}
 export function replayFrameSeekTime(frames: VideoFrame[], timeMS: number, fps: number): number

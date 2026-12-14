@@ -5,7 +5,7 @@ import { ObjectSelect } from './ObjectSelect'
 import { objectCropURL } from './ObjectThumbnail'
 import { TrackingVideo } from './TrackingVideo'
 import type { TrackingVideoHandle } from './TrackingVideo'
-import { frameAtTime, nearestCrop } from './videoOverlay.mjs'
+import { frameAtTime, nearestCrop, replayTrackContinuation } from './videoOverlay.mjs'
 import type { VideoTrack } from './videoOverlay.mjs'
 
 type Point = {x: number; y: number}
@@ -120,6 +120,7 @@ export function TrackedObjects({eventID, files, fileURL, objectThumbnails, track
     return name.trim() && first && Number.isFinite(first.time) ? [{id, time: first.time}] : []
   }).sort((a, b) => a.time - b.time || a.id - b.id), [names, objects])
   const observations = (selected === null ? undefined : objects.get(selected)) ?? emptyObservations
+  const continuation = useMemo(() => replayTrackContinuation(objects, names, selected), [objects, names, selected])
   const selectObject = useCallback((id: number | null) => {
     setSelected(id)
     setPosition(0)
@@ -227,7 +228,7 @@ export function TrackedObjects({eventID, files, fileURL, objectThumbnails, track
       {durationError && <p className="error" role="alert">{durationError}</p>}
       {durationRange && <p className="muted" role="status">Showing {visibleObjects.length.toLocaleString()} of {objects.size.toLocaleString()} tracked objects</p>}
     </form>}
-    {hasVideo && <TrackingVideo ref={videoPlayer} key={eventID} trackedURL={trackedURL} originalURL={originalURL} trackedNeedsConversion={trackedNeedsConversion} showTargetBoxes={showTargetBoxes} frames={frames} fps={fps} selected={selected} points={points} name={selected === null ? '' : names[String(selected)] ?? ''} sourceWidth={sourceSize.width} sourceHeight={sourceSize.height} objectOptions={visibleObjects} onSelectObject={selectObject} namedObjectNavigation={namedObjectNavigation} onTimeChange={setVideoTime} onPlayingChange={setVideoPlaying} onDurationChange={setVideoDuration} onReadyChange={setVideoReady}/>}
+    {hasVideo && <TrackingVideo ref={videoPlayer} key={eventID} trackedURL={trackedURL} originalURL={originalURL} trackedNeedsConversion={trackedNeedsConversion} showTargetBoxes={showTargetBoxes} frames={frames} fps={fps} selected={selected} continuation={continuation} points={points} name={selected === null ? '' : names[String(selected)] ?? ''} sourceWidth={sourceSize.width} sourceHeight={sourceSize.height} objectOptions={visibleObjects} onSelectObject={selectObject} namedObjectNavigation={namedObjectNavigation} onTimeChange={setVideoTime} onPlayingChange={setVideoPlaying} onDurationChange={setVideoDuration} onReadyChange={setVideoReady}/>}
     <h3>Tracked objects</h3>
     {objects.size === 0 ? <p className="muted">{loadingFrames ? 'Loading object tracking data…' : 'No object tracking data is available for this event.'}</p> : visibleObjects.length === 0 ? <p className="muted">No tracked objects match the duration filter.</p> : <>
       <ObjectSelect label="Object" options={visibleObjects} value={selected} onChange={selectObject}/>

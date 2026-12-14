@@ -19,6 +19,54 @@ export function selectedTrackAtTime(frames, selected, seconds) {
   return frameAtTime(frames, seconds)?.tracks?.find(track => track.id === selected)
 }
 
+export function detectedReplayTrack(frame, selected, continuation) {
+  if (selected == null) return undefined
+  const tracks = frame?.tracks
+  return tracks?.find(track => track.id === selected && !track.missed_frames) ??
+    (continuation && frame?.time_ms > continuation.after ? tracks?.find(track => track.id === continuation.id && !track.missed_frames) : undefined)
+}
+
+function trackBoxesOverlap(a, b) {
+  const width = Math.min(a.box_x + a.box_width, b.box_x + b.box_width) - Math.max(a.box_x, b.box_x)
+  const height = Math.min(a.box_y + a.box_height, b.box_y + b.box_height) - Math.max(a.box_y, b.box_y)
+  const area = Math.min(a.box_width * a.box_height, b.box_width * b.box_height)
+  return width > 0 && height > 0 && area > 0 && width * height >= area * 0.18
+}
+
+// Use a second ID only when the user gave it the same name and the two
+// tracks moved together in multiple frames where both were detected.
+export function replayTrackContinuation(objects, names, selected) {
+  const observations = objects.get(selected)
+  const name = names[selected]?.trim()
+  if (!name || !observations || observations.length < 3) return undefined
+  const end = observations.at(-1).time
+  let continuation
+  for (const [id, candidate] of objects) {
+    if (id === selected || names[id]?.trim() !== name || candidate.length < 3 ||
+        candidate.at(-1).time <= end) continue
+    const shared = []
+    let matching = 0
+    let i = nextPointIndex(candidate, observations[0].time - 1)
+    for (const observation of observations) {
+      while (i < candidate.length && candidate[i].time < observation.time) i++
+      const other = candidate[i]
+      if (!other || other.time !== observation.time) continue
+      shared.push([observation.track, other.track])
+      if (trackBoxesOverlap(observation.track, other.track)) matching++
+    }
+    if (candidate[i]?.time !== end || matching < 3 || matching < 0.75 * shared.length) continue
+    const [a, b] = shared[0]
+    const [endA, endB] = shared.at(-1)
+    const dxA = endA.x - a.x, dyA = endA.y - a.y
+    const dxB = endB.x - b.x, dyB = endB.y - b.y
+    const movement = Math.hypot(dxA, dyA) * Math.hypot(dxB, dyB)
+    if (!(movement >= 36 && dxA * dxB + dyA * dyB >= 0.9 * movement)) continue
+    if (continuation !== undefined) return undefined
+    continuation = {id, after: end}
+  }
+  return continuation
+}
+
 // Points contain only actual detections of the selected object. Frame stepping
 // skips any frames where the tracker only retained a last-seen position.
 export function adjacentTrackTimes(points, timeMS) {

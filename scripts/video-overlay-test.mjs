@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {adjacentReplayTimes, adjacentTrackTimes, frameAtTime, nearestCrop, originalVideoTimeline, pathAtTime, replayFrameSeekTime, selectedTrackAtTime, trackingTimeScale, visibleTrackBox} from '../frontend/src/components/videoOverlay.mjs'
+import {adjacentReplayTimes, adjacentTrackTimes, detectedReplayTrack, frameAtTime, nearestCrop, originalVideoTimeline, pathAtTime, replayFrameSeekTime, replayTrackContinuation, selectedTrackAtTime, trackingTimeScale, visibleTrackBox} from '../frontend/src/components/videoOverlay.mjs'
 
 const frames = [
   {time_ms: 0, tracks: []},
@@ -91,6 +91,34 @@ test('selects only the requested object at the shared playback time', () => {
   assert.equal(selectedTrackAtTime(records, 2, 0.1).x, 95)
   assert.equal(selectedTrackAtTime(records, 1, 0.2).x, 30)
   assert.equal(selectedTrackAtTime(records, 1, 0).x, 10)
+})
+
+test('follows a same-named continuation after the selected fragment loses its detection', () => {
+  const observations = (id, rows) => rows.map(([x, y, box_x, box_y, box_width, box_height], i) => ({
+    time: i * 33, track: {id, x, y, box_x, box_y, box_width, box_height},
+  }))
+  const fragment = observations(1261, [
+    [562, 71, 549, 63, 26, 17], [580, 81, 554, 65, 52, 32],
+    [624, 105, 612, 96, 24, 18], [612, 100, 607, 95, 11, 10],
+  ])
+  const longer = observations(1262, [
+    [529, 53, 482, 25, 95, 56], [591, 88, 576, 78, 31, 20],
+    [624, 105, 610, 94, 28, 22], [621, 104, 614, 99, 15, 11], [657, 124, 645, 114, 24, 20],
+  ])
+  const unrelated = longer.map(({time, track}, i) => ({time, track: {...track, id: 1264, x: 700 - i * 40}}))
+  const objects = new Map([[1261, fragment], [1262, longer], [1264, unrelated]])
+  const names = {1261: 'Cylinder', 1262: 'Cylinder', 1264: 'Cylinder'}
+  const continuation = replayTrackContinuation(objects, names, 1261)
+  assert.deepEqual(continuation, {id: 1262, after: fragment[3].time})
+  assert.equal(replayTrackContinuation(objects, {...names, 1262: 'Bird'}, 1261), undefined)
+  objects.set(1264, longer)
+  assert.equal(replayTrackContinuation(objects, names, 1261), undefined)
+
+  const lastSeen = {...fragment[3].track, missed_frames: 1}
+  assert.equal(detectedReplayTrack({time_ms: 0, tracks: [fragment[0].track, longer[0].track]}, 1261, continuation), fragment[0].track)
+  assert.equal(detectedReplayTrack({time_ms: 0, tracks: [longer[0].track]}, 1261, continuation), undefined)
+  assert.equal(detectedReplayTrack({time_ms: 132, tracks: [lastSeen, longer[4].track]}, 1261, continuation), longer[4].track)
+  assert.equal(detectedReplayTrack({time_ms: 165, tracks: [lastSeen, {...longer[4].track, missed_frames: 1}]}, 1261, continuation), undefined)
 })
 
 test('makes a tiny marker visible without moving it outside the frame', () => {

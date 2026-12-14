@@ -353,8 +353,22 @@ func (s *Server) trackingOriginalVideoTiming(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	fps, conversion := s.originalVideoConversionSettings(id, segment)
-	if ready, _ := playbackFileReady(s.trackingPlaybackPath(source, stat, fps, segment)); ready {
-		writeJSON(w, http.StatusOK, map[string]bool{"prepared": true})
+	path := s.trackingPlaybackPath(source, stat, fps, segment)
+	if ready, _ := playbackFileReady(path); ready {
+		var timing *mp4PlaybackTimeline
+		if prepared, err := os.Open(path); err == nil {
+			if info, err := prepared.Stat(); err == nil && info.Mode().IsRegular() {
+				timing = readMP4PlaybackTimeline(prepared, info.Size())
+			}
+			prepared.Close()
+		}
+		if timing != nil && conversion.frames > 0 && conversion.frames != len(timing.FrameTimes) {
+			timing = nil
+		}
+		writeJSON(w, http.StatusOK, struct {
+			Prepared bool `json:"prepared"`
+			*mp4PlaybackTimeline
+		}{Prepared: true, mp4PlaybackTimeline: timing})
 		return
 	}
 	var timing *mp4PlaybackTimeline
