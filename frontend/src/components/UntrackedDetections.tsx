@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ObjectThumbnail, objectCropURL } from './ObjectThumbnail'
 
 type Detection = { id: number; x: number; y: number; width: number; height: number }
@@ -10,10 +10,12 @@ type ObjectDetails = Pick<SavedObject, 'name' | 'note'>
 type SavedDirection = 'previous' | 'next'
 type DetectionSelection = { id: number; sourceFrame: number; focus: 'crop' | SavedDirection | null }
 
-export function UntrackedDetections({eventID, frameCount, originalAvailable, showBoxes}: {
+export function UntrackedDetections({eventID, frameCount, originalAvailable, showBoxes, detectionJump, onSavedChanged}: {
   eventID: string; frameCount: number; originalAvailable: boolean; showBoxes: boolean
+  detectionJump?: {detectionID: number}; onSavedChanged: () => void
 }) {
   const [open, setOpen] = useState(false)
+  const handledJump = useRef<typeof detectionJump>(undefined)
   const [review, setReview] = useState<ReviewData | null>(null)
   const [index, setIndex] = useState(0)
   const [selection, setSelection] = useState<DetectionSelection | null>(null)
@@ -24,6 +26,10 @@ export function UntrackedDetections({eventID, frameCount, originalAvailable, sho
   const [saving, setSaving] = useState(false)
   const [savedError, setSavedError] = useState('')
   const baseURL = `/api/v1/tracking/events/${encodeURIComponent(eventID)}`
+
+  useEffect(() => {
+    if (detectionJump) setOpen(true)
+  }, [detectionJump])
 
   useEffect(() => {
     if (!open || review) return
@@ -56,6 +62,7 @@ export function UntrackedDetections({eventID, frameCount, originalAvailable, sho
       const response = await fetch(`${baseURL}/saved-detections/${detectionID}?details=1`, options)
       if (!response.ok) throw new Error('Could not update saved objects.')
       setSaved(await response.json() as SavedDetections)
+      onSavedChanged()
     } catch {
       setSavedError('Could not update saved objects.')
     } finally {
@@ -102,7 +109,7 @@ export function UntrackedDetections({eventID, frameCount, originalAvailable, sho
   const previousSaved = savedIndex > 0 ? savedEntries[savedIndex - 1] : undefined
   const nextSaved = savedIndex >= 0 ? savedEntries[savedIndex + 1] : undefined
 
-  function openSavedObject(id: number, object: SavedObject, focus: 'crop' | SavedDirection = 'crop') {
+  const openSavedObject = useCallback((id: number, object: SavedObject, focus: 'crop' | SavedDirection = 'crop') => {
     const matches = (frame: ReviewFrame) => frame.source_frame === object.source_frame && frame.detections.some(detection => detection.id === id)
     let targetIndex = frames.findIndex(matches)
     if (targetIndex < 0) {
@@ -116,14 +123,22 @@ export function UntrackedDetections({eventID, frameCount, originalAvailable, sho
     setSavedError('')
     setIndex(targetIndex)
     setSelection({id, sourceFrame: object.source_frame, focus})
-  }
+  }, [frames, framesBeforeBriefFilter])
+
+  useEffect(() => {
+    if (!detectionJump || handledJump.current === detectionJump || !open || !review || !saved) return
+    handledJump.current = detectionJump
+    const id = detectionJump.detectionID
+    if (saved[id]) openSavedObject(id, saved[id])
+    else setSavedError('This detection is no longer saved.')
+  }, [detectionJump, open, review, saved, openSavedObject])
 
   function browseToFrame(nextIndex: number) {
     setIndex(nextIndex)
     setSelection(null)
   }
 
-  return <details onToggle={event => setOpen(event.currentTarget.open)}>
+  return <details open={open} onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>Review untracked detections ({frameCount.toLocaleString()} frames)</summary>
     {open && <>
       {error ? <p className="error" role="alert">{error}</p> : !review ? <p role="status">Loading detections…</p> : null}

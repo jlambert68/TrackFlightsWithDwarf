@@ -122,6 +122,7 @@ func (s *Server) HandlerWithShutdown(shutdown func()) http.Handler {
 	mux.HandleFunc("GET /api/v1/tracking/events/{id}/objects/{track}/crops", s.trackingObjectCrops)
 	mux.HandleFunc("GET /api/v1/events", s.emptyEvents)
 	mux.HandleFunc("GET /api/v1/dwarf/downloads", s.emptyDownloads)
+	mux.HandleFunc("POST /api/v1/dwarf/snapshot", s.dwarfSnapshot)
 	mux.HandleFunc("GET /", s.static)
 	return s.withRequestLog(mux)
 }

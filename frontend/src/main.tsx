@@ -6,6 +6,8 @@ import { useAircraftMetadata, useFlightTraces } from './useFlightTraces'
 import { useReplayTracks } from './useReplayTracks'
 import type { TrackPoint } from './trackHistory'
 import { ObjectTracking } from './components/ObjectTracking'
+import { DwarfCamera } from './components/DwarfCamera'
+import type { DwarfPointingInput } from './components/DwarfCamera'
 import { TrackingEvents } from './components/TrackingEvents'
 import { NostrMonitor } from './components/NostrMonitor'
 
@@ -162,6 +164,7 @@ function FlightMapView() {
 function App() {
   const [active, setActive] = useState('Overview')
   const [replayVisited, setReplayVisited] = useState(false)
+  const [dwarfPointing, setDwarfPointing] = useState<DwarfPointingInput>({ azimuth: '', elevation: '' })
   const [status, setStatus] = useState<Status | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [shutdown, setShutdown] = useState<'idle' | 'requesting' | 'accepted' | 'failed'>('idle')
@@ -190,7 +193,7 @@ function App() {
       {shutdown === 'requesting' ? 'Shutting down…' : 'Shut down backend'}
     </button>
     {shutdown === 'failed' && <span className="error" role="alert">Could not shut down the backend.</span>}
-  </div>}<small>{status ? `${status.accessMode} · ${status.services.tracking}` : 'Checking system…'}</small></aside><main><p className="eyebrow">OBSERVATORY CONSOLE</p><h1>{active}</h1>{error ? <p className="error">Unable to load system status: {error}</p> : active === 'Overview' ? <div className="cards">{Object.entries(status?.services ?? {}).map(([name, state]) => <article key={name}><h2>{name}</h2><p>{state}</p></article>)}</div> : active === 'Flight map' ? <FlightMapView/> : active === 'Object tracking' ? <ObjectTracking/> : active === 'Events' ? <TrackingEvents/> : active === 'Nostr' ? <NostrMonitor/> : active === 'Flight replay' ? null : <section className="workspace">This workspace is ready for the {active.toLowerCase()} service migration.</section>}{replayVisited && <div hidden={active !== 'Flight replay'}><ReplayView active={active === 'Flight replay'}/></div>}</main></div>
+  </div>}<small>{status ? `${status.accessMode} · ${status.services.tracking}` : 'Checking system…'}</small></aside><main><p className="eyebrow">OBSERVATORY CONSOLE</p><h1>{active}</h1>{error ? <p className="error">Unable to load system status: {error}</p> : active === 'Overview' ? <div className="cards">{Object.entries(status?.services ?? {}).map(([name, state]) => <article key={name}><h2>{name}</h2><p>{state}</p></article>)}</div> : active === 'Flight map' ? <FlightMapView/> : active === 'DWARF camera' ? <DwarfCamera pointing={dwarfPointing} onPointingChange={setDwarfPointing} showConnection/> : active === 'Object tracking' ? <ObjectTracking pointing={dwarfPointing} onPointingChange={setDwarfPointing}/> : active === 'Events' ? <TrackingEvents/> : active === 'Nostr' ? <NostrMonitor/> : active === 'Flight replay' ? null : <section className="workspace">This workspace is ready for the {active.toLowerCase()} service migration.</section>}{replayVisited && <div hidden={active !== 'Flight replay'}><ReplayView active={active === 'Flight replay'}/></div>}</main></div>
 }
 function useState<T>(value: T) { return React.useState<T>(value) }
 function useEffect(effect: React.EffectCallback, dependencies: React.DependencyList) { return React.useEffect(effect, dependencies) }

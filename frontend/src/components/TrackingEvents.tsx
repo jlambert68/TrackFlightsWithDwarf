@@ -7,6 +7,7 @@ import { UntrackedDetections } from './UntrackedDetections'
 type NamedTrackingObject = {
   id: number
   name: string
+  savedDetection?: boolean
   startTimeMs?: number
   durationSeconds?: number
   thumbnailPath?: string
@@ -90,7 +91,7 @@ function compareSortValues(a: SortValue, b: SortValue, direction: SortDirection)
   return direction === 'ascending' ? order : -order
 }
 
-function NamedObject({eventID, object, onOpen}: {eventID: string; object: NamedTrackingObject; onOpen: (eventID: string, trackID: number) => void}) {
+function NamedObject({eventID, object, onOpen}: {eventID: string; object: NamedTrackingObject; onOpen: (eventID: string, object: NamedTrackingObject) => void}) {
   const {name, startTimeMs, durationSeconds, thumbnailPath, preview: frame} = object
   let thumbnail = thumbnailPath ? eventFileURL(eventID, thumbnailPath) : undefined
   if (!thumbnail && frame && startTimeMs !== undefined) {
@@ -102,7 +103,7 @@ function NamedObject({eventID, object, onOpen}: {eventID: string; object: NamedT
   const preview = useObjectPreview(thumbnail, `Close-up of ${name}`)
   return <>
     <button type="button" className={thumbnail ? 'tracking-event-object-preview' : undefined}
-      onClick={() => { preview.hide(); onOpen(eventID, object.id) }}
+      onClick={() => { preview.hide(); onOpen(eventID, object) }}
       onFocus={event => preview.show(event.currentTarget)} onBlur={preview.hide}
       onPointerEnter={event => { if (event.pointerType !== 'touch') preview.show(event.currentTarget) }}
       onPointerLeave={preview.hide}>{name}</button>
@@ -119,7 +120,7 @@ export function TrackingEvents() {
   const [onlyUntracked, setOnlyUntracked] = useState(false)
   const tableRegion = useRef<HTMLDivElement>(null)
   const replayDetails = useRef<HTMLElement>(null)
-  const [selection, setSelection] = useState<{eventID: string; jump?: {trackID: number}}>()
+  const [selection, setSelection] = useState<{eventID: string; jump?: {trackID: number} | {detectionID: number}}>()
   const selectedID = selection?.eventID ?? ''
   const jump = selection?.jump
   const [eventFiles, setEventFiles] = useState<{id: string; details: EventFiles}>()
@@ -140,8 +141,8 @@ export function TrackingEvents() {
   const noTracks = selected?.summary?.no_tracks === true
   const reviewFrames = selected?.summary?.untracked_detection_frames ?? 0
 
-  function openNamedObject(eventID: string, trackID: number) {
-    setSelection({eventID, jump: {trackID}})
+  function openNamedObject(eventID: string, object: NamedTrackingObject) {
+    setSelection({eventID, jump: object.savedDetection ? {detectionID: object.id} : {trackID: object.id}})
   }
 
   useEffect(() => {
@@ -236,7 +237,7 @@ export function TrackingEvents() {
             <td>{trackingResult(event) ?? '—'}</td>
             <td className="tracking-event-count">{formatCount(event.trackedObjects)}</td>
             <td className="tracking-event-named-objects">{event.namedObjects?.length ? event.namedObjects.map((object, index) =>
-              <Fragment key={object.id}>{index > 0 && ', '}<NamedObject eventID={event.id} object={object} onOpen={openNamedObject}/></Fragment>) : '—'}</td>
+              <Fragment key={`${object.savedDetection ? 'saved' : 'track'}-${object.id}`}>{index > 0 && ', '}<NamedObject eventID={event.id} object={object} onOpen={openNamedObject}/></Fragment>) : '—'}</td>
             <td className="tracking-event-count">{formatCount(event.summary?.untracked_detection_frames)}</td>
             <td className="tracking-event-count">{formatCount(event.savedObjects)}</td>
           </tr>
@@ -245,15 +246,17 @@ export function TrackingEvents() {
     </div>}
     {selected && <section ref={replayDetails}>
       <h3>{noTracks || reviewFrames > 0 ? selected.summary?.source ?? selected.id : selected.id}</h3>
+      {files.includes('dwarf-camera.json') && <p><a href={fileURL('dwarf-camera.json')} download="dwarf-camera.json">Download DWARF camera readings</a></p>}
       {originalAvailable && (reviewFrames > 0 || !noTracks && hasTrackingPlayback) &&
         <p><label><input type="checkbox" checked={showTargetBoxes} onChange={event => setShowTargetBoxes(event.currentTarget.checked)}/> Show target boxes</label></p>}
       {noTracks ? <p>No moving objects tracked.</p> : <>
         {video && <p><a href={fileURL(video)} download={video}>Download tracked video ({video === 'tracked.avi' ? 'AVI' : 'MP4'})</a></p>}
         {crop && <img className="tracking-crop" src={fileURL(crop)} alt="Tracked object crop"/>}
         {!details && !filesError && <p className="muted" role="status">Loading video details…</p>}
-        {details && hasTrackingPlayback && <TrackedObjects key={selectedID} eventID={selectedID} files={files} fileURL={fileURL} objectThumbnails={objectThumbnails} trackedURL={trackedURL} originalURL={originalURL} trackedNeedsConversion={video === 'tracked.avi'} showTargetBoxes={showTargetBoxes} onShowTargetBoxesChange={setShowTargetBoxes} onNamesChanged={refreshAfterNameChange} objectJump={jump}/>}
+        {details && hasTrackingPlayback && <TrackedObjects key={selectedID} eventID={selectedID} files={files} fileURL={fileURL} objectThumbnails={objectThumbnails} trackedURL={trackedURL} originalURL={originalURL} trackedNeedsConversion={video === 'tracked.avi'} showTargetBoxes={showTargetBoxes} onShowTargetBoxesChange={setShowTargetBoxes} onNamesChanged={refreshAfterNameChange} objectJump={jump && 'trackID' in jump ? jump : undefined}/>}
       </>}
-      {reviewFrames > 0 && <UntrackedDetections key={selected.id} eventID={selected.id} frameCount={reviewFrames} originalAvailable={originalAvailable} showBoxes={showTargetBoxes}/>}
+      {reviewFrames > 0 && <UntrackedDetections key={selected.id} eventID={selected.id} frameCount={reviewFrames} originalAvailable={originalAvailable} showBoxes={showTargetBoxes}
+        detectionJump={jump && 'detectionID' in jump ? jump : undefined} onSavedChanged={refreshAfterNameChange}/>}
       <details><summary>Event details</summary><pre>{JSON.stringify(selected.summary, null, 2)}</pre></details>
       <h4>Files</h4>{filesError && <p className="error" role="alert">{filesError}</p>}<ul>{files.slice(0, 100).map(file => <li key={file}><a href={fileURL(file)} target="_blank" rel="noreferrer">{file}</a></li>)}</ul>{files.length > 100 && <p className="muted">Showing the first 100 files.</p>}
     </section>}

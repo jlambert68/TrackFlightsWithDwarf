@@ -25,6 +25,7 @@ type trackingEventListItem struct {
 type namedTrackingObject struct {
 	ID              int                    `json:"id"`
 	Name            string                 `json:"name"`
+	SavedDetection  bool                   `json:"savedDetection,omitempty"`
 	StartTimeMS     *int64                 `json:"startTimeMs,omitempty"`
 	DurationSeconds *float64               `json:"durationSeconds,omitempty"`
 	ThumbnailPath   string                 `json:"thumbnailPath,omitempty"`
@@ -98,11 +99,51 @@ func (s *Server) readTrackingEventListItem(root *os.Root, id string) (trackingEv
 			if saved, err := readSavedDetections(event); err == nil {
 				count := len(saved)
 				item.SavedObjects = &count
+				item.NamedObjects = append(item.NamedObjects, namedSavedDetections(event, saved)...)
 			}
 			event.Close()
 		}
 	}
+	sortNamedObjects(item.NamedObjects)
 	return item, nil
+}
+
+// Saved detections and tracks have separate ID spaces. A saved name refers
+// to the specific frame chosen during review, even in a video with no tracks.
+func namedSavedDetections(event *os.Root, saved map[int]savedDetection) []namedTrackingObject {
+	var objects []namedTrackingObject
+	pending := make(map[int]int)
+	for id, detection := range saved {
+		name := strings.TrimSpace(detection.Name)
+		if name == "" || id <= 0 || detection.SourceFrame <= 0 {
+			continue
+		}
+		pending[id] = len(objects)
+		objects = append(objects, namedTrackingObject{ID: id, Name: name, SavedDetection: true})
+	}
+	if len(objects) == 0 {
+		return nil
+	}
+	// Keep names visible even if the review file is missing or incomplete.
+	_ = walkReviewFrames(event, func(frame reviewFrame) bool {
+		for _, d := range frame.Detections {
+			index, ok := pending[d.ID]
+			if !ok || saved[d.ID].SourceFrame != frame.SourceFrame {
+				continue
+			}
+			obj := &objects[index]
+			obj.StartTimeMS = &frame.TimeMS
+			if d.Width > 0 && d.Height > 0 && frame.FrameWidth > 0 && frame.FrameHeight > 0 {
+				obj.Preview = &trackingObjectPreview{
+					SourceFrame: frame.SourceFrame, FrameWidth: frame.FrameWidth, FrameHeight: frame.FrameHeight,
+					Box: trackedFrameBox{X: d.X, Y: d.Y, Width: d.Width, Height: d.Height},
+				}
+			}
+			delete(pending, d.ID)
+		}
+		return len(pending) > 0
+	})
+	return objects
 }
 
 func (s *Server) trackingEventNames(root *os.Root, id string) map[string]string {
@@ -155,7 +196,11 @@ func namedTrackingObjects(root *os.Root, eventID string, names map[string]string
 		}
 		objects = append(objects, object)
 	}
-	sort.Slice(objects, func(i, j int) bool {
+	return objects
+}
+
+func sortNamedObjects(objects []namedTrackingObject) {
+	sort.SliceStable(objects, func(i, j int) bool {
 		a, b := objects[i], objects[j]
 		if a.StartTimeMS == nil && b.StartTimeMS != nil {
 			return false
@@ -170,7 +215,6 @@ func namedTrackingObjects(root *os.Root, eventID string, names map[string]string
 		}
 		return a.ID < b.ID
 	})
-	return objects
 }
 
 type trackingFrameStats struct {

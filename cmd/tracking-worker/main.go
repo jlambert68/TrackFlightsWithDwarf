@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jlambert/trackflights/internal/dwarf"
 	"github.com/jlambert/trackflights/internal/objecttracking/engine"
 	"gocv.io/x/gocv"
 )
@@ -34,6 +35,7 @@ func main() {
 	threshold := flag.Float64("threshold", -1, "foreground threshold")
 	trackingAreaPercent := flag.Float64("tracking-area-percent", 100, "percentage of frame height to track (1–100), centered vertically")
 	profile := flag.String("profile", "general", "general or rolling_ball")
+	dwarfMetadata := flag.String("dwarf-metadata", "", "DWARF live telemetry source and optional measured pointing in JSON")
 	flag.Parse()
 	if *input == "" || *output == "" || (*mode != "file" && *mode != "live") || (*profile != "general" && *profile != "rolling_ball") {
 		fmt.Fprintln(os.Stderr, "invalid tracking arguments")
@@ -45,6 +47,12 @@ func main() {
 	}
 	if !(*trackingAreaPercent >= 1 && *trackingAreaPercent <= 100) {
 		fmt.Fprintln(os.Stderr, "tracking area must be between 1 and 100 percent")
+		os.Exit(2)
+	}
+	var dwarfSource dwarf.Source
+	if *dwarfMetadata != "" && (*mode != "live" || json.Unmarshal([]byte(*dwarfMetadata), &dwarfSource) != nil ||
+		dwarfSource.Host == "" || (dwarfSource.Lens != "tele" && dwarfSource.Lens != "wide") || dwarfSource.Validate() != nil) {
+		fmt.Fprintln(os.Stderr, "invalid DWARF metadata source")
 		os.Exit(2)
 	}
 	stop := make(chan os.Signal, 1)
@@ -137,7 +145,33 @@ func main() {
 	if review != nil {
 		tracker.Hooks.OnDetections = review.observe
 	}
+	var telemetry *dwarf.Recording
+	var openEventDir string
+	if dwarfSource.Host != "" {
+		telemetry = dwarf.StartRecording(dwarfSource)
+		tracker.Hooks.OnEventStart = func(dir string) error {
+			openEventDir = dir
+			telemetry.BeginEvent()
+			return nil
+		}
+		tracker.Hooks.OnEventSaved = func(dir string) error {
+			if err := telemetry.SaveEvent(dir, dwarfSource); err != nil {
+				fmt.Fprintln(os.Stderr, "save DWARF metadata:", err)
+			} else {
+				openEventDir = ""
+			}
+			return enc.Encode(map[string]any{"type": "event", "directory": dir})
+		}
+	}
 	err := tracker.Run()
+	if telemetry != nil {
+		telemetry.Close()
+		if openEventDir != "" {
+			if err := telemetry.SaveEvent(openEventDir, dwarfSource); err != nil {
+				fmt.Fprintln(os.Stderr, "save DWARF metadata:", err)
+			}
+		}
+	}
 	if review != nil {
 		if err == nil && frames == 0 {
 			err = errors.New("input video did not deliver any frames")

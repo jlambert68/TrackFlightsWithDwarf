@@ -23,6 +23,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jlambert/trackflights/internal/dwarf"
 	"github.com/jlambert/trackflights/internal/jobs"
 )
 
@@ -189,12 +190,13 @@ func trackingUploadReadError(w http.ResponseWriter, err error) {
 
 func (s *Server) trackingStart(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Mode      string `json:"mode"`
-		Input     string `json:"input"`
-		Profile   string `json:"profile"`
-		Original  *bool  `json:"original"`
-		Mask      bool   `json:"mask"`
-		FullVideo bool   `json:"fullVideo"`
+		Mode      string         `json:"mode"`
+		Input     string         `json:"input"`
+		Profile   string         `json:"profile"`
+		Original  *bool          `json:"original"`
+		Mask      bool           `json:"mask"`
+		FullVideo bool           `json:"fullVideo"`
+		Pointing  dwarf.Pointing `json:"dwarfPointing"`
 		trackingOptions
 	}
 	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req) != nil {
@@ -232,6 +234,7 @@ func (s *Server) trackingStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	input := req.Input
+	var dwarfSource *dwarf.Source
 	switch req.Mode {
 	case "file":
 		if input == "sample" {
@@ -258,6 +261,11 @@ func (s *Server) trackingStart(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "enter a valid RTSP URL", 400)
 			return
 		}
+		if err := req.Pointing.Validate(); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		dwarfSource = dwarfRecordingSource(s.currentConfig().Dwarf, u, req.Pointing)
 	default:
 		http.Error(w, "invalid input mode", 400)
 		return
@@ -291,7 +299,7 @@ func (s *Server) trackingStart(w http.ResponseWriter, r *http.Request) {
 		original = *req.Original
 	}
 	job := s.jobs.Start("object-tracking", func(ctx context.Context, progress func(float64, string)) error {
-		return s.runTracking(ctx, worker, req.Mode, input, req.Profile, original, req.Mask, req.FullVideo, req.trackingOptions, progress)
+		return s.runTracking(ctx, worker, req.Mode, input, req.Profile, original, req.Mask, req.FullVideo, req.trackingOptions, dwarfSource, progress)
 	})
 	if job.ID == "" {
 		http.Error(w, "server is shutting down", http.StatusServiceUnavailable)
@@ -300,8 +308,15 @@ func (s *Server) trackingStart(w http.ResponseWriter, r *http.Request) {
 	s.tracking.jobID = job.ID
 	writeJSON(w, 202, job)
 }
-func (s *Server) runTracking(ctx context.Context, worker, mode, input, profile string, original, mask, fullVideo bool, options trackingOptions, progress func(float64, string)) error {
+func (s *Server) runTracking(ctx context.Context, worker, mode, input, profile string, original, mask, fullVideo bool, options trackingOptions, dwarfSource *dwarf.Source, progress func(float64, string)) error {
 	args := []string{"-input", input, "-mode", mode, "-profile", profile, "-original=" + strconv.FormatBool(original), "-mask=" + strconv.FormatBool(mask), "-full-video=" + strconv.FormatBool(fullVideo), "-output", s.trackingEventsRoot()}
+	if dwarfSource != nil {
+		value, err := json.Marshal(dwarfSource)
+		if err != nil {
+			return err
+		}
+		args = append(args, "-dwarf-metadata", string(value))
+	}
 	for _, option := range []struct {
 		name  string
 		value *float64
@@ -504,7 +519,7 @@ func (s *Server) trackingEventFiles(w http.ResponseWriter, r *http.Request) {
 	items := []string{}
 	thumbnails := map[int]string{}
 	priority := map[string]bool{}
-	for _, name := range []string{"event.json", "tracking.json", "untracked-detections.json", "saved-detections.json", "tracked.mp4", "tracked.avi", "track_names.json"} {
+	for _, name := range []string{"event.json", "tracking.json", dwarf.RecordingFile, "untracked-detections.json", "saved-detections.json", "tracked.mp4", "tracked.avi", "track_names.json"} {
 		f, err := root.Open(filepath.Join(relativeID, name))
 		if err != nil {
 			continue

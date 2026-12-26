@@ -176,6 +176,8 @@ type reviewDetection struct {
 }
 
 type reviewFrame struct {
+	FrameWidth  int               `json:"-"`
+	FrameHeight int               `json:"-"`
 	SourceFrame int               `json:"source_frame"`
 	TimeMS      int64             `json:"time_ms"`
 	Detections  []reviewDetection `json:"detections"`
@@ -208,10 +210,21 @@ func walkReviewFrames(event *os.Root, visit func(reviewFrame) bool) error {
 	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
 		return errors.New("invalid detection review header")
 	}
+	var width, height int
 	for decoder.More() {
 		key, err := decoder.Token()
 		if err != nil {
 			return err
+		}
+		if key == "width" || key == "height" {
+			dimension := &width
+			if key == "height" {
+				dimension = &height
+			}
+			if err := decoder.Decode(dimension); err != nil {
+				return err
+			}
+			continue
 		}
 		if key != "frames" {
 			var value json.RawMessage
@@ -224,7 +237,7 @@ func walkReviewFrames(event *os.Root, visit func(reviewFrame) bool) error {
 			return errors.New("invalid detection review frames")
 		}
 		for decoder.More() {
-			var frame reviewFrame
+			frame := reviewFrame{FrameWidth: width, FrameHeight: height}
 			if err := decoder.Decode(&frame); err != nil {
 				return err
 			}

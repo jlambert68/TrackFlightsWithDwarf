@@ -388,6 +388,11 @@ binary if needed. Build the worker on the machine that runs object tracking;
 `make build-pi` cross-compiles only the main app and SDR service, not the
 OpenCV worker.
 
+For offline processing with Docker, run `make test-tracking-image` to build
+and test the standalone Linux amd64 worker. See the [Google Cloud Batch
+plan](CLOUD_BATCH_VIDEO_PLAN.md) for a local file example and the proposed
+`c4-highcpu-16` deployment.
+
 Open **Object tracking** to choose a recorded video, upload an MP4, AVI, MOV or
 MKV file (up to 10 GiB), or enter a live RTSP stream URL. Files already on the
 server can be placed in `data/tracking-input` and selected in the **Video** list.

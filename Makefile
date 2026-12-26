@@ -2,6 +2,11 @@ SHELL := /bin/bash
 
 GO_INSTALL_DIR ?= $(HOME)/.local/trackflights-go
 GO ?= $(if $(wildcard $(GO_INSTALL_DIR)/current/bin/go),$(GO_INSTALL_DIR)/current/bin/go,go)
+# A Snap refresh can remove the versioned GOROOT inherited from the IDE.
+# In that case, let the selected Go binary locate its own installation.
+ifneq ($(shell test -n "$$GOROOT" && test ! -d "$$GOROOT" && printf missing),)
+unexport GOROOT
+endif
 NPM ?= npm
 PYTHON ?= python3
 APT_GET ?= apt-get
@@ -22,6 +27,7 @@ SDR_DEVICE ?= 0
 SDR_GAIN ?= auto
 SDR_PPM ?= 0
 DOCKER ?= docker
+TRACKING_IMAGE ?= trackflights/tracking-worker:local
 NOSTR_CONTAINER ?= nostr-relay
 NOSTR_IMAGE ?= ghcr.io/mattn/nostr-relay:latest
 NOSTR_NATIVE_IMAGE ?= trackflights-nostr-relay:pi
@@ -71,6 +77,14 @@ install-tracking: ## Install Ubuntu OpenCV development libraries and FFmpeg for 
 build-tracking: ## Build the optional OpenCV object tracking worker.
 	@mkdir -p "$(BIN_DIR)"
 	PKG_CONFIG_LIBDIR="$(OPENCV_PKG_CONFIG_LIBDIR)" CGO_ENABLED=1 GOCACHE="$(GOCACHE)" $(GO) build -tags opencv -o "$(BIN_DIR)/tracking-worker" ./cmd/tracking-worker
+
+.PHONY: build-tracking-image test-tracking-image
+build-tracking-image: ## Build the Linux amd64 tracking worker for Google Cloud Batch.
+	$(DOCKER) build --platform linux/amd64 -f tracking-worker.Dockerfile -t "$(TRACKING_IMAGE)" .
+
+test-tracking-image: build-tracking-image ## Test HEVC tracking and full MP4 export in Docker.
+	$(DOCKER) run --rm -i --platform linux/amd64 --network none --entrypoint /bin/sh \
+		"$(TRACKING_IMAGE)" -eu < scripts/test-tracking-image.sh
 
 test-tracking: build-tracking ## Run the migrated OpenCV tracking and worker integration tests.
 	PKG_CONFIG_LIBDIR="$(OPENCV_PKG_CONFIG_LIBDIR)" CGO_ENABLED=1 GOCACHE="$(GOCACHE)" $(GO) test -tags opencv ./internal/objecttracking/engine ./cmd/tracking-worker

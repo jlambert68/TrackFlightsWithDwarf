@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
+import { DwarfCamera, dwarfPointingValues } from './DwarfCamera'
+import type { DwarfPointingInput } from './DwarfCamera'
 import { TrackingEvents } from './TrackingEvents'
 import './objectTracking.css'
 
@@ -6,7 +8,10 @@ type Job = { id?: string; state?: string; progress?: number; message?: string; e
 type Status = { workerAvailable: boolean; job: Job; hasPreview: boolean; frame?: { frame?: number; detections?: number; tracks?: number; recording?: boolean; fixedLength?: boolean } }
 type Input = {id: string; name: string}
 
-export function ObjectTracking() {
+export function ObjectTracking({ pointing, onPointingChange }: {
+  pointing: DwarfPointingInput
+  onPointingChange: (pointing: DwarfPointingInput) => void
+}) {
   const [status, setStatus] = useState<Status | null>(null)
   const [inputs, setInputs] = useState<Input[]>([])
   const [input, setInput] = useState('sample')
@@ -22,9 +27,10 @@ export function ObjectTracking() {
 
   useEffect(() => {
     const controller = new AbortController()
-    fetch('/api/v1/settings', {signal: controller.signal}).then(r => r.ok ? r.json() : Promise.reject()).then((settings: {dwarf?: {host?: string}}) => {
+    fetch('/api/v1/settings', {signal: controller.signal}).then(r => r.ok ? r.json() : Promise.reject()).then((settings: {dwarf?: {host?: string; camera?: string}}) => {
       const host = settings.dwarf?.host?.trim()
-      if (host && /^[a-zA-Z0-9.:-]+$/.test(host)) setURL(current => current === 'rtsp://192.168.88.1/ch0/stream0' ? `rtsp://${host}/ch0/stream0` : current)
+      const channel = settings.dwarf?.camera === 'wide' ? 'ch1' : 'ch0'
+      if (host && /^[a-zA-Z0-9.:-]+$/.test(host)) setURL(current => current === 'rtsp://192.168.88.1/ch0/stream0' ? `rtsp://${host}/${channel}/stream0` : current)
     }).catch(() => {})
     return () => controller.abort()
   }, [])
@@ -69,6 +75,7 @@ export function ObjectTracking() {
       body: JSON.stringify({
         mode, input: mode === 'file' ? input : url, profile, original, mask, fullVideo: mode === 'file' && fullVideo,
         trackingAreaPercent,
+        ...(mode === 'live' && {dwarfPointing: dwarfPointingValues(pointing)}),
         ...(minArea !== '' && {minArea: Number(minArea)}),
         ...(slowSpeed !== '' && {slowSpeed: Number(slowSpeed)}),
         ...(fastSpeed !== '' && {fastSpeed: Number(fastSpeed)}),
@@ -106,6 +113,7 @@ export function ObjectTracking() {
       </div>
       <small>Leave a field empty to use the selected profile’s default.</small>
     </details>
+    <DwarfCamera pointing={pointing} onPointingChange={onPointingChange} tracking={active}/>
     {status && !status.workerAvailable && <p className="error">Tracking worker unavailable. Install the OpenCV prerequisites and run <code>make build-tracking</code>.</p>}
     {error && <p className="error" role="alert">{error}</p>}
     {status?.job.error && <p className="error" role="alert">{status.job.error}</p>}

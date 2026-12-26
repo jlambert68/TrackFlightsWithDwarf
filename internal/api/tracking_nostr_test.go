@@ -76,7 +76,7 @@ func TestCompletedTrackingPublishesSignedSummary(t *testing.T) {
 	if err := os.WriteFile(worker, []byte(script), 0750); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.runTracking(context.Background(), worker, "file", "/private/input.mp4", "general", false, false, false, trackingOptions{}, func(float64, string) {}); err != nil {
+	if err := s.runTracking(context.Background(), worker, "file", "/private/input.mp4", "general", false, false, false, trackingOptions{}, nil, func(float64, string) {}); err != nil {
 		t.Fatal(err)
 	}
 	select {
