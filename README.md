@@ -21,6 +21,77 @@ The service intentionally starts without SDR or DWARF hardware. `POST
 /api/v1/flights/frames` accepts a JSON object with a `frame` field containing
 one `rtl_adsb` `*HEX;` frame, which supports fixture-driven development.
 
+## DWARF 3 nearest-plane capture
+
+Build the OpenCV worker with `make build-tracking`. Install `curl` with FTP support
+and `ffprobe` on the backend. Run `make run-local` for a local SDR or use the
+receiver callback setup below. Open **DWARF camera** and save the camera host.
+
+### Automatic motor calibration
+
+Under **DWARF camera → Nearest plane**, confirm **Full rotation and tilt are clear**
+and select **Calibrate motors**. This works indoors without SDR or a sky view.
+Homing may sweep beyond the configured tracking limits. Keep cables, filters
+and other obstructions clear and avoid any path across the Sun.
+
+TrackFlights checks both motor references. It homes only axes reporting
+`-14520`, pitch first, then rotation. It waits up to 35 seconds per axis for
+completion and verifies two stable position readings. **Stop calibration**
+requests a motor stop. If the connection drops, check the device directly.
+The routine uses motor commands and takes no pictures.
+
+When starting tracking with **Use calibrated motor readings**, the same check
+and automatic homing run if full travel was confirmed for this start. Without
+that confirmation, missing references block motor-based tracking. Homing is
+never triggered by opening the page, taking a snapshot or running a stationary
+test. Mechanical references alone cannot determine true north or level.
+
+To run the supervised hardware check twice and verify the second pass skips
+homing, set `TRACKFLIGHTS_TEST_HOME_MOTORS` to the camera host and run
+`go test -count=1 -run TestMotorHomingHardware -v ./internal/dwarf`.
+
+### Capture and analysis
+
+**Run stationary camera test** works without SDR or sky visibility. Keep the
+mount clear and supervise it. The app enables native Airplane detection, disarms
+it and, if no clip was recorded, takes a short telephoto test video. This writes
+a real file on the camera. The test sends no app-directed movement commands.
+The device may still respond to a visual detection. Auto Capture uses mode 6
+and leaves the telephoto shutter on manual 1/200 s.
+
+**Start plane tracking** requires an aligned mount with reliable pointing feedback.
+Confirm camera coordinates, height, elevation limits and offsets. Check alignment
+against known landmarks after moving the mount. Use gyro angles if available.
+Alternatively, use **Read and save camera settings** at two known angles to
+calibrate each referenced motor. Calculate signed scale as angle change divided
+by reading change, unwrapping north crossings. Offset equals known angle minus
+reading times scale. Verify against a third point before starting. Code -14520
+means the device has no motor reference. Without gyro angles or referenced
+motors, live aiming stops. Do not rely on software Sun checks alone. Supervise
+the first outdoor runs and keep the entire travel area clear.
+
+The backend reads only fresh frames arriving on `/api/v1/sdr/frames` with the
+receiver reporting `receiving`. Replay, map injections and Nostr history cannot
+drive the camera. Keep the callback endpoint on a trusted network. The nearest
+eligible aircraft is ranked by estimated 3D range. Airplane mode detects a
+class, so the ICAO is an intended target, never a verified identification.
+Switching targets ends the current clip. **Stop tracking** disarms the session
+and leaves pending media work running. Closing the browser does not stop it.
+
+**Camera clips** shows progress, failures and retry actions. The backend keeps
+capture metadata under `data/plane-captures`, downloads to `data/tracking-input`
+and runs the local general tracking profile. Stationary tests use a 500-pixel
+minimum area to reduce indoor noise. Automated clips bypass publishing.
+Originals remain on the device. Restarting resumes pending media jobs with
+camera control disarmed. See the [design and field checks](DWARF_PLANE_AUTOTRACK_PLAN.md).
+
+For supervised hardware tests, set `TRACKFLIGHTS_TEST_DWARF` to the host and run
+`go test -count=1 -run TestAirplaneHardware ./internal/dwarf`. For the recording
+test, set `TRACKFLIGHTS_TEST_STATIONARY` to the host and
+`TRACKFLIGHTS_TRACKING_WORKER` to the absolute worker path, then run
+`go test -count=1 -run TestStationaryHardware ./internal/api`. The latter test
+uses a temporary local data directory.
+
 ## Flight replay archive
 
 When direct ADSB.lol trace access is unavailable, TrackFlights can read tracks

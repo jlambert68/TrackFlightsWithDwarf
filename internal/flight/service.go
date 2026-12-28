@@ -151,17 +151,32 @@ func (s *Service) ConsumeLineWithPosition(line string, received time.Time, remot
 	}
 	message.Frames = previous.Frames + 1
 	message.Callsign = first(message.Callsign, previous.Callsign)
+	if message.GeometricMeters == nil {
+		message.GeometricMeters = previous.GeometricMeters
+		message.GeometricTime = previous.GeometricTime
+	} else {
+		message.GeometricTime = message.LastSeen
+	}
 	if message.AltitudeFeet == nil {
 		message.AltitudeFeet = previous.AltitudeFeet
+		message.AltitudeTime = previous.AltitudeTime
+	} else {
+		message.AltitudeTime = message.LastSeen
 	}
 	if message.SpeedKnots == nil {
 		message.SpeedKnots = previous.SpeedKnots
+		message.VelocityTime = previous.VelocityTime
+	} else {
+		message.VelocityTime = message.LastSeen
 	}
 	if message.HeadingDeg == nil {
 		message.HeadingDeg = previous.HeadingDeg
 	}
 	if message.VerticalFPM == nil {
 		message.VerticalFPM = previous.VerticalFPM
+		message.VerticalTime = previous.VerticalTime
+	} else {
+		message.VerticalTime = message.LastSeen
 	}
 	if message.Latitude == nil {
 		message.Latitude, message.Longitude = previous.Latitude, previous.Longitude

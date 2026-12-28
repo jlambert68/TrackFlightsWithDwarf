@@ -1,3 +1,4 @@
+import { PlaneTracking } from "./PlaneTracking"
 import { useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
 
@@ -142,6 +143,7 @@ export function DwarfCamera({ pointing, onPointingChange, tracking, showConnecti
     </form>
     <p className="muted">Optional manual angles apply to a fixed camera position. Live DWARF recordings also save timestamped readings.</p>
     {showConnection && <DwarfConnection/>}
+    {showConnection && <PlaneTracking/>}
     {error && <p className="error" role="alert">{error}</p>}
     {snapshot && result && <>
       <div className="dwarf-camera-controls">

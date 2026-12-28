@@ -29,6 +29,8 @@ import (
 var assets embed.FS
 
 type Server struct {
+	planes         planeSession
+	media          planeQueue
 	tracking       trackingState
 	sdrMu          sync.Mutex
 	nostrStatus    string
@@ -58,6 +60,7 @@ func NewServer(logger *slog.Logger, cfg config.Config, store *config.Store, mana
 	flights.SetAircraftExpiry(cfg.Flight.AircraftExpiry())
 	server := &Server{logger: logger, config: cfg, store: store, jobs: manager, flights: flights, metadata: aircraft.NewClient("https://hexdb.io/api/v1/aircraft"), routes: flightroute.NewClient("https://api.adsbdb.com/v0/callsign"), weather: weather.NewClient(filepath.Join(dataRoot, "weather")), dataRoot: dataRoot, started: time.Now().UTC(), playBell: playHostBell}
 	server.historyClient(cfg.Flight.HistoryBaseURL)
+	server.recoverCaptures()
 	return server
 }
 
@@ -121,7 +124,11 @@ func (s *Server) HandlerWithShutdown(shutdown func()) http.Handler {
 	mux.HandleFunc("PUT /api/v1/tracking/events/{id}/names/{track}", s.trackingNames)
 	mux.HandleFunc("GET /api/v1/tracking/events/{id}/objects/{track}/crops", s.trackingObjectCrops)
 	mux.HandleFunc("GET /api/v1/events", s.emptyEvents)
-	mux.HandleFunc("GET /api/v1/dwarf/downloads", s.emptyDownloads)
+	mux.HandleFunc("GET /api/v1/dwarf/downloads", s.downloads)
+	mux.HandleFunc("POST /api/v1/dwarf/downloads/{id}/retry", s.retryCapture)
+	mux.HandleFunc("GET /api/v1/dwarf/autotrack", s.planeStatus)
+	mux.HandleFunc("POST /api/v1/dwarf/autotrack/start", s.startPlanes)
+	mux.HandleFunc("POST /api/v1/dwarf/autotrack/stop", s.stopPlanes)
 	mux.HandleFunc("POST /api/v1/dwarf/snapshot", s.dwarfSnapshot)
 	mux.HandleFunc("GET /", s.static)
 	return s.withRequestLog(mux)
@@ -380,9 +387,6 @@ func (s *Server) writeReplayStream(w http.ResponseWriter, r *http.Request, windo
 }
 func (s *Server) emptyEvents(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"items": []any{}, "nextCursor": nil})
-}
-func (s *Server) emptyDownloads(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"items": []any{}})
 }
 func (s *Server) static(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimPrefix(path.Clean(r.URL.Path), "/")

@@ -33,6 +33,10 @@ type Message struct {
 	PositionTime       time.Time
 	PositionReference  string
 	LastSeen           time.Time
+
+	AltitudeTime, VelocityTime, VerticalTime time.Time `json:"-"`
+	GeometricMeters                          *int      `json:"-"`
+	GeometricTime                            time.Time `json:"-"`
 }
 
 func (m Message) String() string {
@@ -102,12 +106,16 @@ func Decode(frame []byte) (Message, error) {
 	switch {
 	case m.TypeCode >= 1 && m.TypeCode <= 4:
 		m.Callsign = decodeCallsign(frame)
-	case m.TypeCode >= 9 && m.TypeCode <= 18:
+	case m.TypeCode >= 9 && m.TypeCode <= 18, m.TypeCode >= 20 && m.TypeCode <= 22:
 		m.CPRLat = bits(frame, 55, 17)
 		m.CPRLon = bits(frame, 72, 17)
 		m.CPROdd = bits(frame, 54, 1) == 1
 		m.HasCPR = true
-		if altitude, ok := decodeAltitude(frame); ok {
+		if m.TypeCode >= 20 {
+			// TC 20–22 encode GNSS height directly in metres.
+			height := bits(frame, 41, 12)
+			m.GeometricMeters = &height
+		} else if altitude, ok := decodeAltitude(frame); ok {
 			m.AltitudeFeet = &altitude
 		}
 	case m.TypeCode == 19:

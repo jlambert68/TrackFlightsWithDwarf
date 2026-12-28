@@ -17,7 +17,14 @@ func (s *Server) ingestSDR(w http.ResponseWriter, r *http.Request) {
 	}
 	s.sdrMu.Lock()
 	defer s.sdrMu.Unlock()
+	// This separate decoder never sees map injections, Nostr or history.
+	s.planes.mu.Lock()
+	local := s.planes.feed
+	s.planes.mu.Unlock()
 	for _, f := range frames {
+		if local != nil && !f.Received.After(time.Now()) && time.Since(f.Received) < 10*time.Second {
+			_, _ = local.ConsumeLineAt(f.Frame, f.Received)
+		}
 		if s.nostrEnabled() {
 			continue
 		}

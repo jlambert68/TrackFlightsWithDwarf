@@ -130,8 +130,15 @@ func (c *Client) Read(ctx context.Context, lens string) Snapshot {
 		catalog, err := c.cameraSettings(ctx, cameraID)
 		camera <- cameraResult{catalog, err}
 	}()
-	result.Errors = c.readDevice(ctx, cameraID, &result)
+	// Keep time for the mode-specific catalog even when a gyro query
+	// goes unanswered. Auto Capture has its own telephoto exposure setting.
+	deviceCtx, stop := context.WithTimeout(ctx, 2*time.Second)
+	result.Errors = c.readDevice(deviceCtx, cameraID, &result)
+	stop()
 	settings := <-camera
+	if result.ShootingMode != nil && *result.ShootingMode == 6 {
+		settings.catalog, settings.err = c.modeSettings(ctx, cameraID, 6)
+	}
 	if settings.err != nil {
 		result.Errors = append(result.Errors, fmt.Sprintf("Video settings: %v", settings.err))
 	} else {
@@ -148,6 +155,7 @@ type cameraCatalog struct {
 }
 
 type cameraParameter struct {
+	ID      uint64            `json:"paramId"`
 	Name    string            `json:"name"`
 	Current json.RawMessage   `json:"currentValue"`
 	Mode    *int              `json:"currentMode"`
@@ -155,7 +163,10 @@ type cameraParameter struct {
 }
 
 func (c *Client) cameraSettings(ctx context.Context, cameraID int) (cameraCatalog, error) {
-	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, c.httpURL+"/shootingMode/getParamAndSetting", strings.NewReader(`{"modeId":1}`))
+	return c.modeSettings(ctx, cameraID, 1)
+}
+func (c *Client) modeSettings(ctx context.Context, cameraID, mode int) (cameraCatalog, error) {
+	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, c.httpURL+"/shootingMode/getParamAndSetting", strings.NewReader(fmt.Sprintf(`{"modeId":%d}`, mode)))
 	if err != nil {
 		return cameraCatalog{}, err
 	}
@@ -188,7 +199,7 @@ func (c *Client) cameraSettings(ctx context.Context, cameraID int) (cameraCatalo
 	if reply.Code != 0 {
 		return cameraCatalog{}, fmt.Errorf("device returned code %d", reply.Code)
 	}
-	if reply.Data.ModeID != nil && *reply.Data.ModeID != 1 {
+	if reply.Data.ModeID != nil && *reply.Data.ModeID != mode {
 		return cameraCatalog{}, errors.New("camera returned a different shooting mode")
 	}
 	for _, camera := range reply.Data.Cameras {

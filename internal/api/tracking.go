@@ -285,30 +285,45 @@ func (s *Server) trackingStart(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "cannot create events directory", 500)
 		return
 	}
-	s.tracking.mu.Lock()
-	defer s.tracking.mu.Unlock()
-	existing := s.jobs.Get(s.tracking.jobID)
-	if existing.State == jobs.Queued || existing.State == jobs.Running {
-		http.Error(w, "tracking already running", 409)
-		return
-	}
-	s.tracking.preview = nil
-	s.tracking.frame = nil
 	original := true
 	if req.Original != nil {
 		original = *req.Original
 	}
-	job := s.jobs.Start("object-tracking", func(ctx context.Context, progress func(float64, string)) error {
+	job, busy := s.submitTracking(func(ctx context.Context, progress func(float64, string)) error {
 		return s.runTracking(ctx, worker, req.Mode, input, req.Profile, original, req.Mask, req.FullVideo, req.trackingOptions, dwarfSource, progress)
 	})
+	if busy {
+		http.Error(w, "tracking already running", 409)
+		return
+	}
 	if job.ID == "" {
 		http.Error(w, "server is shutting down", http.StatusServiceUnavailable)
 		return
 	}
-	s.tracking.jobID = job.ID
 	writeJSON(w, 202, job)
 }
-func (s *Server) runTracking(ctx context.Context, worker, mode, input, profile string, original, mask, fullVideo bool, options trackingOptions, dwarfSource *dwarf.Source, progress func(float64, string)) error {
+
+func (s *Server) submitTracking(run func(context.Context, func(float64, string)) error) (jobs.Job, bool) {
+	s.tracking.mu.Lock()
+	defer s.tracking.mu.Unlock()
+	existing := s.jobs.Get(s.tracking.jobID)
+	if existing.State == jobs.Queued || existing.State == jobs.Running {
+		return jobs.Job{}, true
+	}
+	s.tracking.preview = nil
+	s.tracking.frame = nil
+	job := s.jobs.Start("object-tracking", run)
+	s.tracking.jobID = job.ID
+	return job, false
+}
+
+type localResults struct {
+	Events   []string
+	Session  string
+	NoTracks bool
+}
+
+func (s *Server) runTracking(ctx context.Context, worker, mode, input, profile string, original, mask, fullVideo bool, options trackingOptions, dwarfSource *dwarf.Source, progress func(float64, string), local ...*localResults) error {
 	args := []string{"-input", input, "-mode", mode, "-profile", profile, "-original=" + strconv.FormatBool(original), "-mask=" + strconv.FormatBool(mask), "-full-video=" + strconv.FormatBool(fullVideo), "-output", s.trackingEventsRoot()}
 	if dwarfSource != nil {
 		value, err := json.Marshal(dwarfSource)
@@ -412,6 +427,13 @@ func (s *Server) runTracking(ctx context.Context, worker, mode, input, profile s
 	}
 	if waitErr != nil {
 		return fmt.Errorf("tracking failed: %s", strings.TrimSpace(stderr.String()))
+	}
+	if len(local) > 0 {
+		*local[0] = localResults{eventIDs, sessionID, noTracks}
+		if noTracks {
+			progress(1, "No moving objects tracked")
+		}
+		return nil
 	}
 	settings := s.currentConfig().Tracking
 	if settings.NostrEnabled != nil && *settings.NostrEnabled {

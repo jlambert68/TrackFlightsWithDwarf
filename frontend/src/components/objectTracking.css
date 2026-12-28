@@ -154,3 +154,8 @@
 .nostr-messages { display: grid; gap: .6rem; margin-top: 1rem; }
 .nostr-messages article { border: 1px solid #25415d; border-radius: .4rem; padding: .8rem; }
 .nostr-messages pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 24rem; overflow: auto; }
+.plane-tracking { border-top: 1px solid #31526e; padding-top: 1rem; margin-top: 1rem; }
+.plane-tracking p, .plane-clip { font-size: .9rem; line-height: 1.5; }
+.plane-clip { padding: .6rem 0; border-top: 1px solid #25415d; overflow-wrap: anywhere; }
+.dwarf-camera-controls label.travel-clearance { display: flex; align-items: center; align-self: center; }
+.dwarf-camera-controls .travel-clearance input { width: auto; }
