@@ -13,7 +13,7 @@ import (
 
 func TestHomeMotors(t *testing.T) {
 	for _, tc := range []struct{ name, order, wantErr string }{
-		{"both", "21", ""}, {"pitch only", "2", ""}, {"ready", "", ""},
+		{"both", "21", ""}, {"pitch only", "2", ""}, {"rotation only", "1", ""}, {"ready", "", ""},
 		{"unstable", "", "still changing"}, {"wrong axis", "", "expected motor"},
 		{"failed", "2", "-14522"}, {"cancel", "2", "context canceled"},
 	} {

@@ -60,6 +60,7 @@ func NewServer(logger *slog.Logger, cfg config.Config, store *config.Store, mana
 	flights.SetAircraftExpiry(cfg.Flight.AircraftExpiry())
 	server := &Server{logger: logger, config: cfg, store: store, jobs: manager, flights: flights, metadata: aircraft.NewClient("https://hexdb.io/api/v1/aircraft"), routes: flightroute.NewClient("https://api.adsbdb.com/v0/callsign"), weather: weather.NewClient(filepath.Join(dataRoot, "weather")), dataRoot: dataRoot, started: time.Now().UTC(), playBell: playHostBell}
 	server.historyClient(cfg.Flight.HistoryBaseURL)
+	server.loadPositioning()
 	server.recoverCaptures()
 	return server
 }
@@ -129,6 +130,10 @@ func (s *Server) HandlerWithShutdown(shutdown func()) http.Handler {
 	mux.HandleFunc("GET /api/v1/dwarf/autotrack", s.planeStatus)
 	mux.HandleFunc("POST /api/v1/dwarf/autotrack/start", s.startPlanes)
 	mux.HandleFunc("POST /api/v1/dwarf/autotrack/stop", s.stopPlanes)
+	mux.HandleFunc("POST /api/v1/dwarf/autotrack/joystick", s.joystickAction)
+	mux.HandleFunc("GET /api/v1/dwarf/autotrack/joystick", s.joystickPreview)
+	mux.HandleFunc("POST /api/v1/dwarf/autotrack/landmark", s.landmarkView)
+	mux.HandleFunc("POST /api/v1/dwarf/autotrack/positioning", s.choosePositioning)
 	mux.HandleFunc("POST /api/v1/dwarf/snapshot", s.dwarfSnapshot)
 	mux.HandleFunc("GET /", s.static)
 	return s.withRequestLog(mux)

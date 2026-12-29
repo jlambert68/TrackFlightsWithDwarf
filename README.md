@@ -27,6 +27,44 @@ Build the OpenCV worker with `make build-tracking`. Install `curl` with FTP supp
 and `ffprobe` on the backend. Run `make run-local` for a local SDR or use the
 receiver callback setup below. Open **DWARF camera** and save the camera host.
 
+**Tracking sounds** is on by default under **Nearest plane**. The tab that
+starts tracking plays a low boing every three seconds while searching or
+aiming. Once the DWARF confirms airplane lock or starts recording, a higher
+boing plays every second. You can switch to the flight map and keep listening.
+Uncheck **Tracking sounds** to mute it. After reloading the page during a run,
+check the option again to enable audio in that tab.
+
+On the live **Flight map**, a green **Camera ray** runs from the DWARF site
+to a ring at the predicted aim point, including the configured aim-ahead
+time. The legend shows the aircraft, azimuth, elevation and slant range.
+During recording the ray and ring flash red once a second and the legend
+shows **REC**. The ray disappears when the target expires or tracking stops.
+
+**Predicted aim point** shows where the camera expects the aircraft to be
+after the age of the last fix plus **Aim ahead** (default 0.5 seconds).
+The app uses the aircraft's reported ground track and speed, or estimates
+them from two local positions taken 1 to 10 seconds apart. It also accounts
+for reported climb or descent. The measured trail stays unchanged.
+
+**Max recording fix age** defaults to 3 seconds for both position and
+altitude. With a reliable motion estimate and a working SDR, the mount
+can keep searching until **Max search fix age** (default 10 seconds from
+the older measurement). Set it to 0 to disable the extra search time.
+**Search only** means the mount can aim but requires fresh data to start
+or continue recording. A turn or speed change can make the estimate drift.
+
+**Aircraft in target order** appears at the top of **DWARF camera** while
+tracking runs. Fresh local aircraft rank ahead of search-only estimates.
+Each group is ordered by predicted current slant range, nearest first.
+Each aircraft shows its ICAO address plus the callsign and
+registration when available. Registration lookups are for display only.
+A tie favors the current target and then the lowest ICAO identifier.
+The camera waits if another candidate in the same group is within 3° of the first. The
+**Camera decision** column explains the current action and why other
+aircraft are waiting or excluded. Unranked rows include incomplete, stale,
+ground and out-of-range reports. Aircraft seen only on the map appear last
+and cannot steer the camera.
+
 ### Automatic motor calibration
 
 Under **DWARF camera → Nearest plane**, confirm **Full rotation and tilt are clear**
@@ -50,6 +88,259 @@ To run the supervised hardware check twice and verify the second pass skips
 homing, set `TRACKFLIGHTS_TEST_HOME_MOTORS` to the camera host and run
 `go test -count=1 -run TestMotorHomingHardware -v ./internal/dwarf`.
 
+### Automatic true north and elevation alignment
+
+#### Joystick and landmark alignment
+
+Use a distant, stationary feature with known coordinates, such as a building
+across the water. This mode needs FFmpeg. It works
+without SDR traffic or stars.
+
+After you save a centered landmark, the next startup offers **Use saved
+positioning**, **New positioning** or **Later**. The choice does not move
+the camera. You can reopen it from **Review saved positioning** on the
+DWARF camera page. Reuse requires the same camera host and site, an
+unchanged mount and an alignment less than 24 hours old. Choose new
+positioning after moving, restarting or rehoming the DWARF. This clears
+the alignment and keeps both sets of coordinates and heights.
+
+TrackFlights stores the camera and target positions locally in
+`config/dwarf-positioning.json` under the data root. Opening a new wide
+preview saves the positions and starts a fresh alignment. Calculating a
+bearing also saves these inputs when there is no completed alignment.
+**Save centered landmark** and **Save and raise** store the measured
+motor directions, true north and elevation offsets after success.
+
+1. Level the base in alt-azimuth mode. Check the camera latitude, longitude
+   and lens altitude in **DWARF camera → Target a landmark**. Roughly point toward
+   the landmark and keep the path clear and well away from the Sun. The app
+   checks the landmark direction, but cannot know the initial camera direction.
+2. Under **Target building**, enter the latitude, longitude
+   and altitude of the exact feature to center, using the same height datum
+   as the camera. Use 0 m for a sea-level waterline. For a lake, enter its
+   surface altitude. For a roof, include its height above the water.
+   Optional defaults come from `dwarf.landmark` in the local settings
+   file. Enter `latitude` and `longitude` in degrees and `height` in meters.
+   You can edit the values in the form for each session.
+   **Calculate bearing** works offline without moving or connecting to the
+   camera.
+3. Confirm the site and level base. Check that the full rotation and tilt
+   path is clear and away from the Sun, then select **Open wide preview**.
+   Keep the preview open and supervise the mount. Once the live feed is
+   visible, the app checks both motor references. It homes only axes that
+   report a missing reference (−14520), pitch first if both need it.
+   Homing can reach the mechanical limits and change the camera's aim.
+   The app verifies both readings before continuing. If calibration fails
+   or the preview is lost, startup stops.
+
+   The app then checks base clearance before raising the lenses. It tests
+   0.30° on each side and returns to the original angle. If the rotation
+   motor explicitly reports a position warning or limit on a probe, the
+   app verifies that the mount stopped, moves 3° inward from the original
+   angle and checks both sides again. This leaves extra room without
+   sweeping to the stops to find the exact midpoint. A second limit,
+   unexpected movement, lost preview or missing feedback stops the check.
+   The result describes clearance at startup only.
+
+   When a horizontal reference is configured for this camera, **Raise
+   the lenses to approximate horizontal** is checked by default. The
+   app then lifts the pitch axis up to 75° in
+   segments of at most 3° at 2°/s, checking both motor readings. It
+   leaves higher positions alone. If the wide feed stalls for a second,
+   the lift stops. Keep the preview open. The app allows up to 10 seconds
+   for fresh video to return and checks that both axes are stable within
+   the expected travel before continuing from the measured pitch. It
+   allows up to three pauses. Closing the preview, losing motor feedback
+   or choosing **Stop joystick** ends the lift. Reopen the wide preview
+   after checking the connection and clearance to start again.
+   Uncheck the option to skip the lift.
+   Switching lenses or retrying direction checks does not repeat
+   homing or the lift.
+
+   After the image settles, the app automatically moves each axis
+   0.30° out and back. Supervise the mount and keep the preview open.
+   The app checks that image regions move in opposite directions and the
+   motors return to their starting readings. Switching lenses within the
+   session does not repeat these movements. **Stop joystick** interrupts
+   the sequence and may leave an axis partway through the check.
+   If a direction is still pending, aim at a well-lit, detailed scene
+   and select **Retry automatic checks** or tap a normal arrow on that
+   axis. If prompted, compare **Show before step** with the live view
+   and report which way the stationary scene shifted.
+4. Once both directions are checked, **click or tap the building** in
+   the wide preview. The green rectangle shows the current
+   telephoto field of view. A click anywhere on the image moves the mount
+   toward the selected point, switches to telephoto and enables **Fine steps**.
+   If the camera does not report the lens registration, use the arrows
+   and choose **Use telephoto** manually. Both routes enable **Fine steps**
+   when both wide directions are verified. Each axis keeps its wide-view
+   direction for this joystick session, even when the telephoto scene
+   lacks enough detail to measure a fine step. An opposite movement
+   detected in telephoto blocks further nudges and saving. Select
+   **Recheck in wide view** to repeat the two automatic direction checks
+   without homing or lifting again. Keep the preview open and
+   supervise the mount. Use **Stop joystick** to cancel.
+   Wide clicks use 0.30° steps followed by 0.0075° increments, with limits
+   of 26° in azimuth and 15° in elevation. Telephoto clicks always use fine
+   increments and are limited to 2° and 1.1° respectively. The app rejects
+   stale frames, checks both motor readings after each normal step or up
+   to eight fine increments, and stops on lost preview or unexpected movement.
+5. Check the result visually. The move uses a geometric estimate and motor
+   feedback. Backlash and optical error can leave the feature off center.
+   Click the exact feature in telephoto or use the arrows with **Fine steps** checked for one increment
+   per tap, about 1.05 m at 8 km. Alignment is saved only when you choose
+   a save action. **Save centered landmark** leaves the camera there. If below the minimum tracking angle,
+   choose **Save and raise** to move vertically into the tracking range.
+   Supervise the lift and use **Stop joystick** to cancel. The lift requires
+   a clear path, a starting elevation of at least −5°, a rise of at most
+   20° and at least 1° between tracking limits. Normal plane slews stay
+   within their configured limits.
+6. Check the pointing against a second known feature before using **Use
+   landmark alignment for tracking**. The app assumes a level base and
+   degree motor readings. The result is a single-point calibration. Realign
+   after moving the base or restarting the camera. The host and site binding
+   expires after 24 hours.
+7. If the camera is still aimed at a landmark outside the tracking range,
+   select **Ignore starting elevation limits for this run** above **Start
+   plane tracking**. Once a suitable aircraft is available, the mount steps
+   vertically into range before aiming. Keep the path clear and supervise
+   the move. Start at or above −5°, within 20° of the range, with limits
+   at least 1° apart. The option resets after one start. Sun checks,
+   aircraft selection and recording limits remain active throughout.
+
+The geometric bearing and elevation use the local east, north and up
+components of the WGS84 position difference. At 8 km a point at the same
+altitude is roughly 0.036° below horizontal due to curvature. A 10 m error
+in relative height changes the angle by roughly 0.072°. Atmospheric
+refraction, especially over water, can shift the apparent position.
+The preview stays in memory. The session times out after 15 minutes.
+The separate **Calibrate motors** button remains available for manual
+startup. Joystick mode never arms airplane capture.
+
+The optional `dwarf.horizontal` setting contains the calibrated camera's
+`host` and the `pitch` motor reading observed when its optical axis was
+horizontal. It applies only to that host with a level base and an upward
+positive pitch axis. Verify the reference if you change cameras, mount
+orientation or firmware. The value is an estimate from the observed
+horizon, independent of the landmark's geographic elevation.
+
+**Testing the joystick** requires FFmpeg for the live preview and Node.js
+and Google Chrome for the browser checks. Run these tests from the project
+root. Each browser test uses a temporary application and browser profile.
+The simulated alignment stays in that application until the test exits.
+
+- Offline, run `TRACKFLIGHTS_TEST_JOYSTICK_BROWSER=1 go test -count=1 -v -run '^TestJoystickBrowserSimulation$' ./internal/api`.
+  The test checks the image of a simulated building at 8 km, both lenses,
+  the normal and fine controls, direction reuse and the saved angles.
+- For a stationary camera check, set `TRACKFLIGHTS_TEST_JOYSTICK_PREVIEW`
+  to the DWARF host and run `go test -count=1 -v -run '^TestJoystickPreviewHardware$' ./internal/dwarf`.
+  It reads motor references and decodes 12 JPEG frames from each lens.
+- **Physical movement** requires a supervised, stable camera with the full
+  travel clear and away from the Sun. The default test requires both motor
+  references to be valid before startup. Set
+  `TRACKFLIGHTS_TEST_JOYSTICK_MOVE` to its host and run
+  `go test -count=1 -v -run '^TestJoystickBrowserHardware$' ./internal/api`.
+  The test checks 0.30° of base clearance on both sides before the four
+  direction-check movements. It verifies the final camera mode and motor
+  readings, allowing for a 3° inward move if a base limit was reported. Set
+  `TRACKFLIGHTS_TEST_DIRECTIONS=1` to test only automatic startup, or
+  `TRACKFLIGHTS_TEST_DIRECTIONS=tele` to also check normal steps in telephoto.
+  Set `TRACKFLIGHTS_TEST_DIRECTIONS=fine` to use the verified wide
+  directions for four 0.0075° telephoto steps and confirm the motor
+  readings return to the original pose. These tests fail on a manual
+  prompt and stop without saving an alignment.
+  To test the full startup, set `TRACKFLIGHTS_TEST_LEVEL_PITCH` to the
+  verified horizontal motor reading. This permits homing to the mechanical
+  limits for missing references, followed by the base clearance check,
+  up to 75° of upward travel and automatic direction detection. If a command fails, check
+  the mount directly since it may have stopped partway through a pair.
+  The default test requests normal rotation and fine pitch. To reverse the
+  settings for a second run, set `TRACKFLIGHTS_TEST_FINE_AXIS=rotation`.
+  The test checks the requests, the 0.0075° fine and 0.30° normal motor
+  increments and the return to the starting readings. Set
+  `TRACKFLIGHTS_TEST_CENTER=1` for two additional clicks in the live,
+  half-size telephoto preview. These move the mount by 0.075° horizontally
+  and 0.0375° vertically and then back. To test automatic lens switching,
+  use `TRACKFLIGHTS_TEST_WIDE_CLICK=1` instead. It clicks near the green
+  rectangle's center and uses a telephoto click to return to the starting
+  readings. Target coordinates are simulated.
+
+#### Daytime alignment from aircraft
+
+1. Install FFmpeg, start local SDR reception, and synchronize the SDR and
+   backend clocks. Level the base in alt-azimuth mode. Both motors must already
+   have references. Daytime alignment never homes the mount.
+2. In **DWARF camera → Nearest plane**, check the camera coordinates, height
+   and elevation limits. Aim the wide camera at clear sky along a busy flight
+   path 20–65° above the horizon, at least 4° inside your limits. Keep the
+   camera at least 45° away from the Sun and supervise it throughout. The app
+   cannot check the initial direction before the first match.
+3. Confirm the site and full clearance. Choose **Align from aircraft**.
+   The status shows the number of fresh SDR tracks with usable heights and
+   the duration of detected motion. The camera must see three distinct aircraft
+   within 30 minutes. Use **Stop calibration** to cancel. Wide frames stay in
+   memory and the app does not arm capture or record during alignment.
+4. After verification, check the three aircraft IDs and the reported
+   disagreement. Leave **Use verified alignment for tracking** checked.
+   Check the aim against a known landmark before starting nearest-plane
+   tracking. Realign after moving the base or restarting the camera.
+
+The matcher compares a single moving object against local ADS-B positions
+at their original reception times. It needs at least five fixes across four
+seconds and 2° of travel, using GNSS height or pressure altitude corrected by
+the [ADS-B GNSS height difference](https://mode-s.org/1090mhz/content/ads-b/5-airborne-velocity.html).
+It rejects ambiguous trajectories. Clouds, clutter, distant aircraft or
+missing height data can prevent a match. **Daytime video timing** defaults
+to an estimated 0.25 s stream delay. Adjust this for measured latency.
+The tracking lead is disabled during alignment.
+
+Two different aircraft must agree on camera direction within 0.35° per axis
+before any movement. Three small steps per axis shift the view by roughly
+0.9° each. A third aircraft must confirm the predicted direction within
+0.35° per axis for a unique pair of motor signs. This checks consistency.
+Clock error, lens distortion, mount tilt or systematic altitude errors can
+still bias the absolute pointing. The same 24-hour host and site limits apply
+to all three alignment methods.
+
+For a stationary hardware stream test set `TRACKFLIGHTS_TEST_DAY_STREAM`
+to the camera host and run
+`go test -count=1 -run TestDayStreamHardware -v ./internal/dwarf`.
+
+#### Night alignment from stars
+
+Install FFmpeg and run `make install-sky` once from the project root. This
+creates `.cache/sky-venv` and installs [ESA tetra3](https://github.com/esa/tetra3),
+its local Hipparcos catalog and [Astropy](https://docs.astropy.org/en/stable/coordinates/index.html).
+When running from elsewhere, set `TRACKFLIGHTS_SKY_PYTHON` to the absolute path
+of the virtual environment's Python executable. No network catalog lookup
+or image upload is required during alignment.
+
+1. Mount the DWARF level in alt-azimuth mode. Synchronize the computer clock.
+   After dark, aim the wide camera at clearly visible stars 20–70° above the
+   horizon. The app requires the Sun to be below −6° at the selected site.
+2. In **DWARF camera → Nearest plane**, check the camera coordinates and
+   altitude, set the elevation limits and confirm the site and full clearance.
+   Choose **Align from stars**. Keep the mount still. Homing can sweep to the
+   mechanical limits if either reference is missing.
+3. The app averages 16 wide-camera frames per view, finds the telephoto center
+   using the camera's lens registration and converts the matched stars to local
+   azimuth and elevation. It checks three views with two small rotation steps
+   and two small pitch steps between them. Each needs eight or more stars and
+   a fit residual below 90 arcseconds. The motor transform assumes a level base
+   and degree readings. The maximum permitted disagreement is 0.1° per axis.
+   This checks local consistency, not absolute accuracy across the whole sky.
+4. Leave **Use verified alignment for tracking** checked and start tracking. The
+   backend uses the measured signs and offsets without manual scale entry.
+   The solution stays in memory for up to 24 hours for that host and site.
+   Realign if the base moves or the camera restarts. Other calibration and
+   test sessions replace the solution. A missing motor reference blocks reuse.
+
+A basement view cannot provide an absolute orientation. To test the solver
+offline, run `.cache/sky-venv/bin/python -B internal/dwarf/test_sky_solver.py`.
+For a supervised no-stars hardware check, set `TRACKFLIGHTS_TEST_STARLESS_DWARF`
+to the host and `TRACKFLIGHTS_SKY_PYTHON` to the absolute interpreter path,
+then run `go test -count=1 -run TestWideCameraNoStarsHardware ./internal/dwarf`.
+
 ### Capture and analysis
 
 **Run stationary camera test** works without SDR or sky visibility. Keep the
@@ -59,7 +350,7 @@ a real file on the camera. The test sends no app-directed movement commands.
 The device may still respond to a visual detection. Auto Capture uses mode 6
 and leaves the telephoto shutter on manual 1/200 s.
 
-**Start plane tracking** requires an aligned mount with reliable pointing feedback.
+**Manual alignment** remains available when you are not using automatic alignment.
 Confirm camera coordinates, height, elevation limits and offsets. Check alignment
 against known landmarks after moving the mount. Use gyro angles if available.
 Alternatively, use **Read and save camera settings** at two known angles to

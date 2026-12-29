@@ -23,6 +23,12 @@ type Control struct {
 	Mode                                  int
 }
 
+// A transport failure can leave a command's result unknown. Distinguish it
+// from an explicit firmware rejection when reconciling camera mode.
+type controlIOError struct{ error }
+
+func (e controlIOError) Unwrap() error { return e.error }
+
 func (c *Client) Connect(ctx context.Context) (*Control, error) {
 	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
@@ -55,7 +61,10 @@ func (d *Control) send(ctx context.Context, module, id uint64, b []byte) error {
 	q := query{module: module, command: id, payload: b}
 	write, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	return d.conn.Write(write, websocket.MessageBinary, q.packet())
+	if err := d.conn.Write(write, websocket.MessageBinary, q.packet()); err != nil {
+		return controlIOError{err}
+	}
+	return nil
 }
 func (d *Control) call(ctx context.Context, module, id uint64, payload []byte) (message, error) {
 	ctx, cancel := context.WithTimeout(ctx, 7*time.Second)
@@ -69,7 +78,7 @@ func (d *Control) reply(ctx context.Context, id uint64) (message, error) {
 	for {
 		typ, data, err := d.conn.Read(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("DWARF command %d: %w", id, err)
+			return nil, fmt.Errorf("DWARF command %d: %w", id, controlIOError{err})
 		}
 		if typ != websocket.MessageBinary {
 			continue
@@ -100,7 +109,7 @@ func (d *Control) reply(ctx context.Context, id uint64) (message, error) {
 			continue
 		}
 		code := body.int(1)
-		if id == motorPositionCommand || id == motorHomeCommand {
+		if id == motorPositionCommand || id == motorHomeCommand || id == motorRunToCommand || id == motorStopCommand {
 			// Motor replies have an axis ID before the return code.
 			return body, nil
 		}
@@ -292,7 +301,8 @@ func (d *Control) Step(ctx context.Context, az, el float64) error {
 	if err := d.Ready(ctx); err != nil {
 		return err
 	}
-	angle := math.Mod(math.Atan2(az, el)*180/math.Pi+360, 360)
+	// DWARF 3 fixed-angle joystick uses 0° for rotation and 90° for pitch.
+	angle := math.Mod(math.Atan2(el, az)*180/math.Pi+360, 360)
 	length := min(1, math.Hypot(az, el)/5)
 	b := protowire.AppendFixed64([]byte{9}, math.Float64bits(angle))
 	b = protowire.AppendFixed64(append(b, 17), math.Float64bits(length))

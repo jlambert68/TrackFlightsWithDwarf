@@ -241,3 +241,21 @@ func TestOverlayAppearanceDefaultsAndPersistence(t *testing.T) {
 		t.Fatal("accepted invalid path thickness")
 	}
 }
+
+func TestLandmarkDefaults(t *testing.T) {
+	store := NewStore(filepath.Join(t.TempDir(), "settings.json"))
+	cfg := Default()
+	p := LandmarkConfig{Latitude: 59.123456789123, Longitude: 18.123456789123}
+	cfg.Dwarf.Landmark = &p
+	if err := store.Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.Load()
+	if err != nil || got.Dwarf.Landmark == nil || *got.Dwarf.Landmark != p {
+		t.Fatal(got.Dwarf.Landmark, err)
+	}
+	cfg.Dwarf.Landmark.Longitude = -181
+	if cfg.Validate() == nil {
+		t.Fatal("accepted invalid longitude")
+	}
+}

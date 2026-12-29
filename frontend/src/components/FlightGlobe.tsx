@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import * as Cesium from 'cesium'
+import type { CameraRay } from './PlaneTracking'
 import 'cesium/Build/Cesium/Widgets/CesiumWidget/CesiumWidget.css'
 import { addWeatherClouds, FlightWeather, useFlightWeather } from './FlightWeather'
 import { splitAtGaps, unresolvedSignalSegments } from '../trackHistory'
@@ -24,6 +25,7 @@ type TrackEntity = {entity: Cesium.Entity; geometry: string; style: string}
 export type AircraftDistances = {camera: number; home?: number}
 type Props = {
   aircraft: GlobeAircraft[]
+  cameraRay?: CameraRay
   receiver?: Point
   selected?: string | null
   onSelect: (icao: string | null) => void
@@ -43,7 +45,7 @@ type Props = {
 
 const aircraftColor = Cesium.Color.fromCssColorString('#49d7ff')
 
-export function FlightGlobe({ aircraft, receiver, selected, onSelect, onDistances, trails, externalTrail, externalTrails, replayTime, weatherActive = true, title, tileURL = 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', terrainURL = 'https://elevation3d.arcgis.com/arcgis/rest/services/WorldElevation3D/Terrain3D/ImageServer', terrainHeightMultiplier = 1, showAirports = true, liveAlerts = false }: Props) {
+export function FlightGlobe({ aircraft, cameraRay, receiver, selected, onSelect, onDistances, trails, externalTrail, externalTrails, replayTime, weatherActive = true, title, tileURL = 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', terrainURL = 'https://elevation3d.arcgis.com/arcgis/rest/services/WorldElevation3D/Terrain3D/ImageServer', terrainHeightMultiplier = 1, showAirports = true, liveAlerts = false }: Props) {
   const host = useRef<HTMLDivElement>(null)
   const viewer = useRef<Cesium.CesiumWidget | null>(null)
   const entities = useRef(new Map<string, Cesium.Entity>())
@@ -61,6 +63,8 @@ export function FlightGlobe({ aircraft, receiver, selected, onSelect, onDistance
   const [audioEnabled, setAudioEnabled] = useState(false)
   const [bellStatus, setBellStatus] = useState('Test the bell to enable browser fallback')
   const audio = useRef<AudioContext | null>(null)
+  const rayPositions = useRef<Cesium.Cartesian3[]>([])
+  const rayRecording = useRef(false)
   const sightEntities = useRef<Cesium.Entity[]>([])
   const projections = useRef(new Map<string, Projection>())
   const [projectionVersion, setProjectionVersion] = useState(0)
@@ -211,6 +215,40 @@ export function FlightGlobe({ aircraft, receiver, selected, onSelect, onDistance
     if (showAirports) addAirports(current)
   }, [aircraft, receiver, selected, showAirports, trails])
 
+  // Keep the ray dynamic so Cesium does not rebuild static geometry on each
+  // fix or move it between opaque and translucent batches during a flash.
+  useEffect(() => {
+    if (!cameraRay) return
+    const {longitude, latitude, height, azimuth, elevation, distance} = cameraRay
+    const origin = Cesium.Cartesian3.fromDegrees(longitude, latitude, height)
+    const target = rayEndpoint(Cesium.Transforms.eastNorthUpToFixedFrame(origin), azimuth, elevation, distance)
+    rayPositions.current = [origin, target]
+    rayRecording.current = cameraRay.recording
+    viewer.current?.scene.requestRender()
+  }, [cameraRay])
+
+  const rayICAO = cameraRay?.icao
+  useEffect(() => {
+    const current = viewer.current
+    if (!current || !rayICAO) return
+    const green = Cesium.Color.fromCssColorString('#35ffc0')
+    const red = Cesium.Color.fromCssColorString('#ff3656')
+    const dim = red.withAlpha(.22)
+    const color = new Cesium.CallbackProperty(() => {
+      if (!rayRecording.current) return green
+      return performance.now() % 1000 < 500 ? red : dim
+    }, false)
+    const entity = current.entities.add({
+      id: 'dwarf-camera-ray', properties: {icao: rayICAO},
+      position: new Cesium.CallbackPositionProperty(() => rayPositions.current[1], false),
+      polyline: {positions: new Cesium.CallbackProperty(() => rayPositions.current, false),
+        width: 4, material: new Cesium.ColorMaterialProperty(color), arcType: Cesium.ArcType.NONE},
+      point: {pixelSize: 24, color: Cesium.Color.TRANSPARENT, outlineColor: color, outlineWidth: 3,
+        disableDepthTestDistance: Number.POSITIVE_INFINITY},
+    })
+    return () => { if (!current.isDestroyed()) current.entities.remove(entity) }
+  }, [rayICAO, onSelect, tileURL, terrainURL])
+
   // Predictions are kept separately from received fixes and online traces.
   // Capture speed/heading once per position; a new fix starts a new sequence.
   useEffect(() => {
@@ -240,7 +278,7 @@ export function FlightGlobe({ aircraft, receiver, selected, onSelect, onDistance
     if (!receiver || !sight.enabled || !validSight(sight)) return
     const origin = Cesium.Cartesian3.fromDegrees(receiver.longitude, receiver.latitude, sight.heightMeters)
     const transform = Cesium.Transforms.eastNorthUpToFixedFrame(origin)
-    const endpoint = (horizontal: number, vertical: number) => { const h = Cesium.Math.toRadians(horizontal), v = Cesium.Math.toRadians(vertical), r = sight.rangeMeters; return Cesium.Matrix4.multiplyByPoint(transform, new Cesium.Cartesian3(r * Math.cos(v) * Math.sin(h), r * Math.cos(v) * Math.cos(h), r * Math.sin(v)), new Cesium.Cartesian3()) }
+    const endpoint = (horizontal: number, vertical: number) => rayEndpoint(transform, horizontal, vertical, sight.rangeMeters)
     const angles = sightAngles(sight)
     const ends = angles.map(beam => endpoint(beam.x, beam.y))
     const center = angles.reduce((sum, angle) => ({x: sum.x + angle.x / angles.length, y: sum.y + angle.y / angles.length}), {x: 0, y: 0})
@@ -360,7 +398,18 @@ export function FlightGlobe({ aircraft, receiver, selected, onSelect, onDistance
   }, [receiver?.latitude, receiver?.longitude, sight.heightMeters, tileURL, terrainURL])
   const changeHeight = (feet: number) => { const current = viewer.current; if (!current) return; const pos = current.camera.positionCartographic; current.camera.setView({ destination: Cesium.Cartesian3.fromRadians(pos.longitude, pos.latitude, feet * .3048), orientation: {heading: current.camera.heading, pitch: current.camera.pitch, roll: 0} }); setCameraHeight(feet) }
   const testBell = async () => { try { audio.current ??= new AudioContext(); await audio.current.resume(); setAudioEnabled(true) } catch { setAudioEnabled(false) }; try { const response = await fetch('/api/v1/flights/sight-bell', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({test: true})}); if (!response.ok) throw new Error(); setBellStatus('Host bell active') } catch { if (audio.current?.state === 'running') { playBell(audio.current); setBellStatus('Host unavailable · using browser audio') } else setBellStatus('Host and browser audio unavailable') } }
-  return <div className="globe-shell"><div ref={host} className="cesium-globe" aria-label={title}/><details className="globe-controls" open><summary>Camera</summary><div className="camera-buttons"><button onClick={flyHome} disabled={!receiver}>Home</button><button onClick={topDown}>Top down</button><button onClick={saveCamera}>Set current as default</button><button onClick={goToDefaultCamera}>Go to default camera position</button></div><label>Camera height {cameraHeight.toLocaleString()} ft <input type="range" min="1000" max="100000" step="250" value={cameraHeight} onChange={e => changeHeight(Number(e.target.value))}/></label>{cameraMessage && <span role="status">{cameraMessage}</span>}</details><div className="globe-readout"><b>{terrainState}</b><span>Camera {camera}</span><span>From home: {cameraDistance}</span><FlightWeather weather={weather} clouds={showClouds} onCloudsChange={setShowClouds}/></div><div className="track-legend"><span className="received">● Received fix / fallback</span><span className="internet">━ Internet history</span>{liveAlerts && <span className="estimate">● Estimated</span>}</div><details className="sight-controls" open><summary>◇ Home sight volume</summary><p>{receiver ? `${receiver.name || "Home receiver"}: ${receiver.latitude.toFixed(5)}, ${receiver.longitude.toFixed(5)}` : "Set home coordinates in Flight map → Map configuration."}</p><p>H° bearing from north · V° elevation</p><label><input type="checkbox" checked={sight.enabled} onChange={e => setSight({...sight, enabled: e.target.checked})}/> Show sight volume</label><p>{liveAlerts ? `${inside.length} aircraft inside · ${bellStatus}` : 'Bell paused during replay or while disconnected'}</p><button onClick={() => void testBell()}>Test bell / enable audio</button><label>Range (m)<input type="number" min="100" max="200000" value={sight.rangeMeters} onChange={e => setSight({...sight, rangeMeters: Number(e.target.value)})}/></label><label>Origin height (m)<input type="number" min="-100" max="10000" value={sight.heightMeters} onChange={e => setSight({...sight, heightMeters: Number(e.target.value)})}/></label>{sight.beams.map((beam, index) => <div className="sight-beam" key={index}><span>Beam {index + 1}</span><label>H°<input type="number" min="0" max="360" value={beam.horizontal} onChange={e => setSight({...sight, beams: sight.beams.map((b, i) => i === index ? {...b, horizontal: Number(e.target.value)} : b)})}/></label><label>V°<input type="number" min="-89" max="89" value={beam.vertical} onChange={e => setSight({...sight, beams: sight.beams.map((b, i) => i === index ? {...b, vertical: Number(e.target.value)} : b)})}/></label></div>)}{!validSight(sight) && <p>Enter valid sight-volume values.</p>}<button onClick={() => setSight(defaultSight())}>Reset sight volume</button></details></div>
+  return <div className="globe-shell"><div ref={host} className="cesium-globe" aria-label={title}/><details className="globe-controls" open><summary>Camera</summary><div className="camera-buttons"><button onClick={flyHome} disabled={!receiver}>Home</button><button onClick={topDown}>Top down</button><button onClick={saveCamera}>Set current as default</button><button onClick={goToDefaultCamera}>Go to default camera position</button></div><label>Camera height {cameraHeight.toLocaleString()} ft <input type="range" min="1000" max="100000" step="250" value={cameraHeight} onChange={e => changeHeight(Number(e.target.value))}/></label>{cameraMessage && <span role="status">{cameraMessage}</span>}</details><div className="globe-readout"><b>{terrainState}</b><span>Camera {camera}</span><span>From home: {cameraDistance}</span><FlightWeather weather={weather} clouds={showClouds} onCloudsChange={setShowClouds}/></div><div className="track-legend">
+    {cameraRay && <span className={cameraRay.recording ? 'camera-ray recording' : 'camera-ray'}>
+      {cameraRay.recording ? '● REC' : '◎'} Camera ray · {cameraRay.name} · {cameraRay.azimuth.toFixed(1)}° az · {cameraRay.elevation.toFixed(1)}° el · {(cameraRay.distance / 1000).toFixed(1)} km
+    </span>}
+    <span className="received">● Received fix / fallback</span><span className="internet">━ Internet history</span>{liveAlerts && <span className="estimate">● Estimated</span>}</div><details className="sight-controls" open><summary>◇ Home sight volume</summary><p>{receiver ? `${receiver.name || "Home receiver"}: ${receiver.latitude.toFixed(5)}, ${receiver.longitude.toFixed(5)}` : "Set home coordinates in Flight map → Map configuration."}</p><p>H° bearing from north · V° elevation</p><label><input type="checkbox" checked={sight.enabled} onChange={e => setSight({...sight, enabled: e.target.checked})}/> Show sight volume</label><p>{liveAlerts ? `${inside.length} aircraft inside · ${bellStatus}` : 'Bell paused during replay or while disconnected'}</p><button onClick={() => void testBell()}>Test bell / enable audio</button><label>Range (m)<input type="number" min="100" max="200000" value={sight.rangeMeters} onChange={e => setSight({...sight, rangeMeters: Number(e.target.value)})}/></label><label>Origin height (m)<input type="number" min="-100" max="10000" value={sight.heightMeters} onChange={e => setSight({...sight, heightMeters: Number(e.target.value)})}/></label>{sight.beams.map((beam, index) => <div className="sight-beam" key={index}><span>Beam {index + 1}</span><label>H°<input type="number" min="0" max="360" value={beam.horizontal} onChange={e => setSight({...sight, beams: sight.beams.map((b, i) => i === index ? {...b, horizontal: Number(e.target.value)} : b)})}/></label><label>V°<input type="number" min="-89" max="89" value={beam.vertical} onChange={e => setSight({...sight, beams: sight.beams.map((b, i) => i === index ? {...b, vertical: Number(e.target.value)} : b)})}/></label></div>)}{!validSight(sight) && <p>Enter valid sight-volume values.</p>}<button onClick={() => setSight(defaultSight())}>Reset sight volume</button></details></div>
+}
+
+function rayEndpoint(transform: Cesium.Matrix4, azimuth: number, elevation: number, distance: number) {
+  const h = Cesium.Math.toRadians(azimuth), v = Cesium.Math.toRadians(elevation)
+  const horizontal = distance * Math.cos(v)
+  const offset = new Cesium.Cartesian3(horizontal * Math.sin(h), horizontal * Math.cos(h), distance * Math.sin(v))
+  return Cesium.Matrix4.multiplyByPoint(transform, offset, new Cesium.Cartesian3())
 }
 
 type SightConfig = { enabled: boolean; rangeMeters: number; heightMeters: number; beams: {horizontal: number; vertical: number}[] }

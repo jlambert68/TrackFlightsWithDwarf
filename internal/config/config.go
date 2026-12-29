@@ -65,8 +65,23 @@ func (c FlightConfig) AircraftExpiry() time.Duration {
 }
 
 type DwarfConfig struct {
-	Host   string `json:"host"`
-	Camera string `json:"camera"`
+	Host       string               `json:"host"`
+	Camera     string               `json:"camera"`
+	Landmark   *LandmarkConfig      `json:"landmark,omitempty"`
+	Horizontal *HorizontalReference `json:"horizontal,omitempty"`
+}
+
+// HorizontalReference is the pitch motor reading for a level optical axis
+// on this host with a level base. Increasing pitch must raise the lenses.
+type HorizontalReference struct {
+	Host  string  `json:"host"`
+	Pitch float64 `json:"pitch"`
+}
+
+type LandmarkConfig struct {
+	Latitude  float64 `json:"latitude"`
+	Longitude float64 `json:"longitude"`
+	Height    float64 `json:"height"`
 }
 
 type TrackingConfig struct {
@@ -106,6 +121,12 @@ func (c Config) Validate() error {
 	}
 	if c.Dwarf.Camera != "tele" && c.Dwarf.Camera != "wide" {
 		return errors.New("DWARF camera must be tele or wide")
+	}
+	if p := c.Dwarf.Landmark; p != nil && !(math.Abs(p.Latitude) <= 90 && math.Abs(p.Longitude) <= 180 && p.Height >= -500 && p.Height <= 9000) {
+		return errors.New("invalid DWARF landmark coordinates or altitude")
+	}
+	if p := c.Dwarf.Horizontal; p != nil && (strings.TrimSpace(p.Host) == "" || !(p.Pitch > 0 && p.Pitch <= 90)) {
+		return errors.New("invalid DWARF horizontal pitch reference")
 	}
 	if c.Flight.Latitude < -90 || c.Flight.Latitude > 90 || c.Flight.Longitude < -180 || c.Flight.Longitude > 180 {
 		return errors.New("flight receiver coordinates are invalid")

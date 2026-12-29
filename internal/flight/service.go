@@ -151,6 +151,11 @@ func (s *Service) ConsumeLineWithPosition(line string, received time.Time, remot
 	}
 	message.Frames = previous.Frames + 1
 	message.Callsign = first(message.Callsign, previous.Callsign)
+	if message.HeightDeltaFeet == nil {
+		message.HeightDeltaFeet, message.HeightDeltaTime = previous.HeightDeltaFeet, previous.HeightDeltaTime
+	} else {
+		message.HeightDeltaTime = message.LastSeen
+	}
 	if message.GeometricMeters == nil {
 		message.GeometricMeters = previous.GeometricMeters
 		message.GeometricTime = previous.GeometricTime
@@ -179,6 +184,9 @@ func (s *Service) ConsumeLineWithPosition(line string, received time.Time, remot
 		message.VerticalTime = message.LastSeen
 	}
 	if message.Latitude == nil {
+		// A callsign or velocity frame cannot make the last airborne fix
+		// eligible again after an aircraft has reported being on the ground.
+		message.OnGround = message.OnGround || previous.OnGround
 		message.Latitude, message.Longitude = previous.Latitude, previous.Longitude
 		message.PositionTime, message.PositionReference = previous.PositionTime, previous.PositionReference
 	}

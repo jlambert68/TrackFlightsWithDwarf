@@ -35,6 +35,8 @@ main { min-width: 0; padding: 2.5rem; } .eyebrow { color: #49d7ff; letter-spacin
 .globe-controls label { color: #b9d0e1; font-size: .72rem; display: grid; gap: .2rem; }
 .track-legend { position: absolute; z-index: 2; right: 1rem; bottom: 1.5rem; display: flex; flex-wrap: wrap; gap: .65rem; padding: .45rem .6rem; border: 1px solid #ffffff24; border-radius: .4rem; background: #06131fe8; font-size: .72rem; }
 .track-legend .received { color: #ef6a6a; } .track-legend .internet { color: #e6a36c; } .track-legend .estimate { color: #fbbf24; }
+.track-legend .camera-ray { flex-basis: 100%; color: #35ffc0; font-weight: 700; font-variant-numeric: tabular-nums; }
+.track-legend .camera-ray.recording { color: #ff8296; }
 .sight-controls { position: absolute; z-index: 3; left: 1rem; top: 1rem; width: 225px; max-height: calc(100% - 6rem); overflow: auto; padding: .6rem; background: #06131fee; border: 1px solid #604483; border-radius: .5rem; font-size: .75rem; }
 .sight-controls summary { color: #e9d5ff; cursor: pointer; } .sight-controls p { color: #b9d0e1; } .sight-controls label { display: flex; justify-content: space-between; align-items: center; gap: .4rem; margin: .3rem 0; }
 .sight-controls input[type=number] { width: 5.5rem; color: #e9f4ff; background: #10243a; border: 1px solid #31526e; border-radius: .3rem; padding: .3rem; } .sight-controls button { background: #15324a; padding: .4rem; } .sight-beam { display: flex; align-items: center; justify-content: space-between; gap: .2rem; } .sight-beam input[type=number] { width: 3.4rem; }

@@ -134,6 +134,8 @@ export function DwarfCamera({ pointing, onPointingChange, tracking, showConnecti
 
   return <section className="dwarf-camera">
     {!showConnection && <h2>DWARF camera</h2>}
+    {showConnection ? <PlaneTracking/> : <p><a href="#landmark">Target a landmark with the DWARF camera</a></p>}
+    {showConnection && <h2>Camera settings</h2>}
     <form className="dwarf-camera-controls" onSubmit={fetchSettings}>
       <button type="submit" disabled={loading}>{loading ? 'Reading camera…' : 'Read and save camera settings'}</button>
       <label>Manual azimuth (°)<input type="number" min="0" max="360" step="any" value={pointing.azimuth} disabled={tracking}
@@ -143,7 +145,6 @@ export function DwarfCamera({ pointing, onPointingChange, tracking, showConnecti
     </form>
     <p className="muted">Optional manual angles apply to a fixed camera position. Live DWARF recordings also save timestamped readings.</p>
     {showConnection && <DwarfConnection/>}
-    {showConnection && <PlaneTracking/>}
     {error && <p className="error" role="alert">{error}</p>}
     {snapshot && result && <>
       <div className="dwarf-camera-controls">

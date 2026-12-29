@@ -21,6 +21,7 @@ type Message struct {
 	CPRLon             int
 	CPROdd             bool
 	HasCPR             bool
+	OnGround           bool `json:"-"`
 	Callsign           string
 	DepartureAirport   string
 	DestinationAirport string
@@ -35,6 +36,8 @@ type Message struct {
 	LastSeen           time.Time
 
 	AltitudeTime, VelocityTime, VerticalTime time.Time `json:"-"`
+	HeightDeltaFeet                          *int      `json:"-"`
+	HeightDeltaTime                          time.Time `json:"-"`
 	GeometricMeters                          *int      `json:"-"`
 	GeometricTime                            time.Time `json:"-"`
 }
@@ -106,6 +109,8 @@ func Decode(frame []byte) (Message, error) {
 	switch {
 	case m.TypeCode >= 1 && m.TypeCode <= 4:
 		m.Callsign = decodeCallsign(frame)
+	case m.TypeCode >= 5 && m.TypeCode <= 8:
+		m.OnGround = true
 	case m.TypeCode >= 9 && m.TypeCode <= 18, m.TypeCode >= 20 && m.TypeCode <= 22:
 		m.CPRLat = bits(frame, 55, 17)
 		m.CPRLon = bits(frame, 72, 17)
@@ -162,6 +167,15 @@ func decodeAltitude(frame []byte) (int, bool) {
 
 func decodeVelocity(frame []byte, m *Message) {
 	subtype := bits(frame, 38, 3)
+	// GNSS minus pressure altitude, TC19 bits 81–88.
+	// https://mode-s.org/1090mhz/content/ads-b/5-airborne-velocity.html
+	if raw := bits(frame, 82, 7); subtype >= 1 && subtype <= 4 && raw > 0 && raw < 127 {
+		delta := (raw - 1) * 25
+		if bits(frame, 81, 1) == 1 {
+			delta = -delta
+		}
+		m.HeightDeltaFeet = &delta
+	}
 	if subtype != 1 && subtype != 2 {
 		return
 	}

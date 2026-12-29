@@ -13,7 +13,8 @@ const (
 	motorStopCommand = 14002
 )
 
-var errUnreferenced = errors.New("motor reference missing (-14520). Confirm full travel is clear and select Calibrate motors")
+// ErrUnreferenced is the DWARF's explicit request for a motor reference.
+var ErrUnreferenced = errors.New("motor reference missing (-14520). Confirm full travel is clear and select Calibrate motors")
 
 func motorResult(m message, axis int) error {
 	if m.int(1) != axis {
@@ -23,13 +24,21 @@ func motorResult(m message, axis int) error {
 	case 0:
 		return nil
 	case -14520:
-		return errUnreferenced
+		return ErrUnreferenced
 	default:
 		return fmt.Errorf("motor %d returned %d", axis, code)
 	}
 }
 func (d *Control) axisPosition(ctx context.Context, axis int) (float64, error) {
 	m, err := d.call(ctx, 6, motorPositionCommand, appendInt(nil, 1, uint64(axis)))
+	// Firmware can time out a position read during repeated feedback
+	// checks. Retry the read once, never a movement command.
+	if err == nil && m.int(1) == axis && m.int(2) == -14512 {
+		if err = pause(ctx, 350*time.Millisecond); err != nil {
+			return 0, err
+		}
+		m, err = d.call(ctx, 6, motorPositionCommand, appendInt(nil, 1, uint64(axis)))
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -101,17 +110,27 @@ func (d *Control) HomeMotors(ctx context.Context, progress func(string)) (MotorP
 		return zero, errors.New("DWARF is busy")
 	}
 	progress("Checking motor references")
+	// Cancelling a WebSocket read also destroys the connection needed for
+	// mode restoration. Let each bounded query finish, checking cancellation
+	// before issuing another command. The actual homing remains cancellable.
+	ioctx := context.WithoutCancel(ctx)
 	var needs [3]bool
 	for _, axis := range []int{2, 1} {
-		_, err := d.axisPosition(ctx, axis)
-		if errors.Is(err, errUnreferenced) {
+		if err := ctx.Err(); err != nil {
+			return zero, err
+		}
+		_, err := d.axisPosition(ioctx, axis)
+		if errors.Is(err, ErrUnreferenced) {
 			needs[axis] = true
 		} else if err != nil {
 			return zero, err
 		}
 	}
 	if needs[1] || needs[2] {
-		if _, err := d.call(ctx, 14, 16404, nil); err != nil {
+		if err := ctx.Err(); err != nil {
+			return zero, err
+		}
+		if _, err := d.call(ioctx, 14, 16404, nil); err != nil {
 			return zero, err
 		}
 	}
@@ -122,7 +141,7 @@ func (d *Control) HomeMotors(ctx context.Context, progress func(string)) (MotorP
 		if err := ctx.Err(); err != nil {
 			return zero, err
 		}
-		state, err := d.state(ctx)
+		state, err := d.state(ioctx)
 		if err != nil {
 			return zero, err
 		}
@@ -137,24 +156,27 @@ func (d *Control) HomeMotors(ctx context.Context, progress func(string)) (MotorP
 		if err = d.homeAxis(ctx, axis); err != nil {
 			return zero, err
 		}
-		if _, err = d.axisPosition(ctx, axis); err != nil {
+		if _, err = d.axisPosition(ioctx, axis); err != nil {
 			return zero, err
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
 	progress("Verifying motor positions")
-	a, b, err := d.Motors(ctx)
+	a, b, err := d.Motors(ioctx)
 	if err != nil {
 		return zero, err
 	}
 	if err = pause(ctx, 350*time.Millisecond); err != nil {
 		return zero, err
 	}
-	x, y, err := d.Motors(ctx)
+	x, y, err := d.Motors(ioctx)
 	if err != nil {
 		return zero, err
 	}
 	if math.Abs(a-x) > 0.01 || math.Abs(b-y) > 0.01 {
 		return zero, errors.New("motor positions are still changing")
 	}
-	return MotorPositions{Rotation: &x, Pitch: &y}, nil
+	return MotorPositions{Rotation: &x, Pitch: &y}, ctx.Err()
 }

@@ -42,8 +42,11 @@ func TestPlaneSelection(t *testing.T) {
 	b.SpeedKnots = &v
 	b.VelocityTime = now
 	s.LeadSeconds = 1
-	if p, _ := s.Nearest([]adsb.Message{b}, now, ""); p.Azimuth <= 180 {
-		t.Fatal("missing west lead", p)
+	p, _ := s.Nearest([]adsb.Message{b}, now, "")
+	// Westward motion is perpendicular to the current southward bearing.
+	wantRange := math.Hypot(p.Distance, v*.514444*s.LeadSeconds)
+	if p.Azimuth <= 180 || math.Abs(p.AimDistance-wantRange) > .001 || !p.ValidUntil.Equal(now.Add(3*time.Second)) {
+		t.Fatal("incorrect westward aim point or expiry", p)
 	}
 }
 func TestPlaneClearPath(t *testing.T) {
@@ -55,5 +58,34 @@ func TestPlaneClearPath(t *testing.T) {
 	}
 	if !s.ClearPath(Angles{359, 35}, Angles{1, 35}, now) || s.ClearPath(Angles{359, 35}, Angles{1, 1}, now) {
 		t.Fatal("wrap or travel limits")
+	}
+}
+
+func TestTargetOrderAndExclusions(t *testing.T) {
+	now := time.Now()
+	site := Site{MinElevation: 10, MaxElevation: 80, MaxAge: 3}
+	msg := func(id string, lat, lon float64) adsb.Message {
+		feet := 3281
+		return adsb.Message{ICAO: id, Latitude: &lat, Longitude: &lon, PositionTime: now, AltitudeFeet: &feet, AltitudeTime: now}
+	}
+	stale, ground, missing := msg("stale", .01, 0), msg("ground", .01, 0), msg("missing", .01, 0)
+	stale.PositionTime = now.Add(-4 * time.Second)
+	ground.TypeCode = 5
+	missing.AltitudeFeet = nil
+	items := []adsb.Message{msg("far", .03, 0), stale, ground, msg("near", 0, .01), missing,
+		msg("low", .2, 0), msg("high", .0001, 0), {ICAO: "no-fix"}}
+	best, ambiguous, rows := site.RankTargets(items, now, "far")
+	if ambiguous || best.ICAO != "near" || len(rows) != len(items) || rows[0].Rank != 1 || rows[0].ICAO != "near" || rows[1].Rank != 2 || rows[1].ICAO != "far" {
+		t.Fatal(best, rows)
+	}
+	for i, row := range rows {
+		if i >= 2 && row.Rank != 0 || i != 0 && row.Reason == "" {
+			t.Fatal(row)
+		}
+	}
+	items = append(items, msg("close", 0, .01))
+	best, ambiguous, rows = site.RankTargets(items, now, "near")
+	if !ambiguous || best.ICAO != "near" || rows[1].ICAO != "close" || rows[0].Reason == "" || rows[1].Reason == "" || rows[2].Rank != 3 {
+		t.Fatal(best, rows)
 	}
 }

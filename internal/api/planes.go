@@ -15,20 +15,37 @@ import (
 	"github.com/jlambert/trackflights/internal/flight"
 )
 
+var errOutsideTracking = errors.New("camera is outside the tracking limits. Select “Ignore starting elevation limits” under Nearest plane and start again, move the mount into range, or realign and select Save and raise")
+var errEntryBlocked = errors.New("no clear vertical path into tracking range. Check starting elevation, tracking limits and Sun clearance")
+
 type planeSettings struct {
 	flight.Site
-	Confirmed, Test       bool
-	AzOffset, ElOffset    float64
-	MotorFeedback         bool
-	HomeOnly, TravelClear bool
-	AzScale, ElScale      float64
+	Landmark                    *flight.Landmark
+	AutoHome                    bool
+	AutoDirections              bool
+	LevelPitch                  float64
+	Confirmed, Test             bool
+	AzOffset, ElOffset          float64
+	MotorFeedback               bool
+	HomeOnly, TravelClear       bool
+	AlignOnly, DayAlign, UseSky bool
+	IgnoreStartLimits           bool
+	VideoLag                    float64
+	AzScale, ElScale            float64
 }
 type planeState struct {
 	Running, Test, Locked, Recording bool
 	HomeOnly                         bool
 	VerifiedMotors                   *dwarf.MotorPositions
+	AlignOnly, DayAlign              bool
+	Alignment                        *skyAlignment
+	SavedPosition                    *savedPosition `json:",omitempty"`
+	CanReuse                         bool
+	Joystick                         *joystickState
 	State, Error, Job                string
 	Target                           flight.Target
+	Candidates                       []flight.Candidate `json:",omitempty"`
+	CameraSite                       *flight.Site       `json:",omitempty"`
 	Camera                           flight.Angles
 	ShutterMS                        int
 	Started                          time.Time
@@ -36,7 +53,11 @@ type planeState struct {
 type planeSession struct {
 	mu    sync.Mutex
 	feed  *flight.Service
+	site  flight.Site
+	day   *flight.DayMatcher
 	state planeState
+	saved *savedPosition
+	stick *joystickSession
 }
 
 func (p *planeSession) update(v planeState) {
@@ -62,7 +83,26 @@ func planeAction(w http.ResponseWriter, r *http.Request) bool {
 func (s *Server) planeStatus(w http.ResponseWriter, r *http.Request) {
 	s.planes.mu.Lock()
 	v := s.planes.state
+	saved := s.planes.saved
+	feed, site := s.planes.feed, s.planes.site
 	s.planes.mu.Unlock()
+	if v.Running && !v.DayAlign && feed != nil && v.State != "Stopping" {
+		v.Candidates = s.targetOrder(feed, site, v)
+	}
+	host := s.currentConfig().Dwarf.Host
+	if saved != nil && saved.Host == host {
+		v.SavedPosition = saved
+		v.CanReuse = saved.reusable(host, time.Now())
+	}
+	if !v.Running || v.State == "Stopping" || !time.Now().Before(v.Target.ValidUntil) {
+		v.CameraSite = nil
+	}
+	if v.Alignment != nil && (time.Since(v.Alignment.At) >= 24*time.Hour || v.Alignment.Host != host) {
+		v.Alignment = nil
+		if !v.Running {
+			v.State = "Alignment expired. Align again."
+		}
+	}
 	if v.State == "" {
 		v.State = "Idle"
 	}
@@ -82,6 +122,32 @@ func (s *Server) stopPlanes(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(202)
 }
 func (req planeSettings) valid() bool {
+	if req.IgnoreStartLimits && !req.UseSky {
+		return false
+	}
+	if req.AutoHome && (req.Landmark == nil || !req.AutoDirections) {
+		return false
+	}
+	if req.LevelPitch != 0 && (req.Landmark == nil || !req.AutoDirections || !(req.LevelPitch > 0 && req.LevelPitch <= 90)) {
+		return false
+	}
+	if req.Landmark != nil {
+		if !req.TravelClear || req.AlignOnly || req.DayAlign || req.Test || req.HomeOnly || req.UseSky || req.MotorFeedback {
+			return false
+		}
+		if _, err := req.Site.LandmarkView(*req.Landmark); err != nil {
+			return false
+		}
+	}
+	if req.DayAlign && (req.AlignOnly || req.VideoLag < 0 || req.VideoLag > 2) {
+		return false
+	}
+	if (req.AlignOnly || req.DayAlign) && (!req.TravelClear || req.HomeOnly || req.Test || req.UseSky) {
+		return false
+	}
+	if req.UseSky && (req.HomeOnly || req.Test) {
+		return false
+	}
 	if req.HomeOnly {
 		return req.TravelClear && !req.Test
 	}
@@ -90,9 +156,10 @@ func (req planeSettings) valid() bool {
 	}
 	return req.Confirmed && math.Abs(req.Latitude) <= 90 && math.Abs(req.Longitude) <= 180 &&
 		req.Height >= -500 && req.Height <= 9000 && req.MaxAge >= 1 && req.MaxAge <= 10 &&
+		req.PredictionSeconds >= 0 && req.PredictionSeconds <= 10 &&
 		req.LeadSeconds >= 0 && req.LeadSeconds <= 3 && req.MinElevation >= 0 && req.MaxElevation <= 89 &&
 		req.MaxElevation > req.MinElevation && math.Abs(req.AzOffset) <= 360 && math.Abs(req.ElOffset) <= 360 &&
-		(!req.MotorFeedback || req.AzScale != 0 && req.ElScale != 0)
+		(req.AlignOnly || req.DayAlign || req.UseSky || !req.MotorFeedback || req.AzScale != 0 && req.ElScale != 0)
 }
 func (s *Server) startPlanes(w http.ResponseWriter, r *http.Request) {
 	if !planeAction(w, r) {
@@ -103,7 +170,19 @@ func (s *Server) startPlanes(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "confirm camera site, clear sky limits and calibration", 400)
 		return
 	}
-	host := s.currentConfig().Dwarf.Host
+	if req.Landmark != nil {
+		view, _ := req.Site.LandmarkView(*req.Landmark)
+		if !req.LandmarkClear(view.Angles, time.Now()) {
+			http.Error(w, "Landmark is too close to the Sun. Choose a different direction.", 400)
+			return
+		}
+	}
+	camera := s.currentConfig().Dwarf
+	host := camera.Host
+	if req.LevelPitch != 0 && (camera.Horizontal == nil || camera.Horizontal.Host != host || camera.Horizontal.Pitch != req.LevelPitch) {
+		http.Error(w, "Horizontal reference changed. Reload the camera page before moving.", 409)
+		return
+	}
 	if strings.TrimSpace(host) == "" {
 		http.Error(w, "set camera host", 400)
 		return
@@ -115,25 +194,88 @@ func (s *Server) startPlanes(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "plane tracking already active", 409)
 		return
 	}
+	var alignment *skyAlignment
+	if req.UseSky {
+		alignment = p.state.Alignment
+		if !alignment.usable(host, req.Site, time.Now()) {
+			http.Error(w, "No current alignment for this camera and site. Align again.", 409)
+			return
+		}
+		if req.IgnoreStartLimits && alignment.Landmark == nil {
+			http.Error(w, "Starting outside the tracking limits requires a landmark alignment.", 400)
+			return
+		}
+		req.MotorFeedback = true
+		// A lost motor reference invalidates the solve. Never re-home under it.
+		req.TravelClear = false
+		req.AzScale, req.ElScale = alignment.AzScale, alignment.ElScale
+		req.AzOffset, req.ElOffset = alignment.AzOffset, alignment.ElOffset
+	}
+	// Repositioning and homing can change the motor references. Keep both
+	// heights but do not offer an older fit after such a session.
+	var saveErr error
+	if req.Landmark != nil {
+		saveErr = s.storePositioning(positionInputs(host, req))
+	} else if req.HomeOnly || req.AlignOnly || req.DayAlign || (req.MotorFeedback && req.TravelClear && !req.Test) {
+		saveErr = s.forgetMotorFit()
+	}
+	if saveErr != nil {
+		http.Error(w, "Could not update saved DWARF positioning.", 500)
+		return
+	}
 	feed := flight.NewService(flight.Receiver{Latitude: req.Latitude, Longitude: req.Longitude})
 	feed.SetAircraftExpiry(15 * time.Second)
-	if !req.Test && !req.HomeOnly {
+	if !req.Test && !req.HomeOnly && !req.AlignOnly && req.Landmark == nil {
 		p.feed = feed
+		p.site = req.Site
 	}
-	initial := planeState{Running: true, Test: req.Test, HomeOnly: req.HomeOnly, State: "Connecting"}
-	p.state = initial
+	var matcher *flight.DayMatcher
+	if req.DayAlign {
+		matcher = &flight.DayMatcher{Site: req.Site}
+		p.day = matcher
+	}
+	initial := planeState{DayAlign: req.DayAlign, AlignOnly: req.AlignOnly, Alignment: alignment, Running: true, Test: req.Test, HomeOnly: req.HomeOnly, State: "Connecting"}
 	kind := "plane-tracking"
+	var stick *joystickSession
+	if req.Landmark != nil {
+		kind = "landmark-alignment"
+		stick = &joystickSession{commands: make(chan joystickCommand)}
+		p.stick = stick
+		view, _ := req.Site.LandmarkView(*req.Landmark)
+		initial.Joystick = &joystickState{View: view, Point: *req.Landmark, Wide: true, Referencing: req.AutoHome}
+		if req.AutoDirections {
+			initial.Joystick.Ask = "checking"
+		}
+	}
+	p.state = initial
+	if req.AlignOnly {
+		kind = "sky-alignment"
+	}
+	if req.DayAlign {
+		kind = "aircraft-alignment"
+	}
 	if req.HomeOnly {
 		kind = "motor-calibration"
 	}
 	j := s.jobs.Start(kind, func(ctx context.Context, _ func(float64, string)) error {
-		run := planeRun{s: s, settings: req, feed: feed, state: initial, client: dwarf.NewClient(host), host: host}
+		run := planeRun{stick: stick, day: matcher, s: s, settings: req, feed: feed, state: initial, client: dwarf.NewClient(host), host: host}
 		err := run.loop(ctx)
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		p.feed = nil
+		p.feed, p.day, p.stick = nil, nil, nil
 		p.state.Running = false
 		p.state.State = "Stopped"
+		if (req.AlignOnly || req.DayAlign || req.Landmark != nil) && err == nil && ctx.Err() == nil && run.state.Alignment != nil {
+			if e := s.acceptAlignment(run.state.Alignment); e != nil {
+				err = fmt.Errorf("aligned for this session, failed to save positioning: %w", e)
+			}
+		}
+		if req.UseSky && err != nil && !errors.Is(err, errOutsideTracking) && !errors.Is(err, errEntryBlocked) && !errors.Is(err, context.Canceled) {
+			p.state.Alignment = nil
+			if errors.Is(err, dwarf.ErrUnreferenced) {
+				err = errors.Join(err, s.forgetMotorFit())
+			}
+		}
 		if req.HomeOnly && err == nil && p.state.VerifiedMotors != nil {
 			p.state.State = "Motor references verified"
 		}
@@ -146,7 +288,7 @@ func (s *Server) startPlanes(w http.ResponseWriter, r *http.Request) {
 		return err
 	})
 	if j.ID == "" {
-		p.feed = nil
+		p.feed, p.day, p.stick = nil, nil, nil
 		p.state = planeState{}
 		http.Error(w, "server stopping", 503)
 		return
@@ -156,31 +298,82 @@ func (s *Server) startPlanes(w http.ResponseWriter, r *http.Request) {
 }
 
 type planeRun struct {
-	s        *Server
-	settings planeSettings
-	feed     *flight.Service
-	state    planeState
-	client   *dwarf.Client
-	host     string
-	device   *dwarf.Control
+	enteringRange bool
+	stick         *joystickSession
+	day           *flight.DayMatcher
+	s             *Server
+	settings      planeSettings
+	feed          *flight.Service
+	state         planeState
+	client        *dwarf.Client
+	host          string
+	device        *dwarf.Control
 }
 
 func (r *planeRun) show(state string) {
 	r.state.State = state
 	r.state.Locked = r.device.Locked
 	r.state.Recording = r.device.Recording
+	r.state.CameraSite = nil
+	if r.state.Target.ICAO != "" && state != "Ambiguous aircraft, waiting" && state != "Ending capture" {
+		r.state.CameraSite = &r.settings.Site
+	}
 	r.s.planes.update(r.state)
 }
+func (s *Server) receivingSDR() bool {
+	s.sdrMu.Lock()
+	defer s.sdrMu.Unlock()
+	return s.sdrSignal == "receiving" && time.Since(s.sdrLastContact) < 15*time.Second
+}
+
 func (r *planeRun) nearest() (flight.Target, bool) {
-	r.s.sdrMu.Lock()
-	ok := r.s.sdrSignal == "receiving" && time.Since(r.s.sdrLastContact) < 15*time.Second
-	r.s.sdrMu.Unlock()
-	if !ok {
+	if !r.s.receivingSDR() {
 		return flight.Target{}, false
 	}
-	return r.settings.Nearest(r.feed.Snapshot(), time.Now(), r.state.Target.ICAO)
+	target, ambiguous, _ := r.feed.CameraTargets(r.settings.Site, time.Now(), r.state.Target.ICAO)
+	return target, ambiguous
+}
+
+// Only the dedicated local decoder participates in target selection. Append
+// map aircraft afterwards so their absence from the SDR is visible too.
+func (s *Server) targetOrder(feed *flight.Service, site flight.Site, v planeState) []flight.Candidate {
+	receiving := s.receivingSDR()
+	_, _, rows := feed.CameraTargets(site, time.Now(), v.Target.ICAO)
+	seen := make(map[string]bool, len(rows))
+	for i := range rows {
+		row := &rows[i]
+		seen[row.ICAO] = true
+		switch {
+		case !receiving:
+			row.Rank, row.Reason = 0, "Local SDR signal unavailable"
+		case row.Reason != "":
+			continue
+		case row.SearchOnly && row.ICAO != v.Target.ICAO:
+			row.Reason = "Nearest predicted aircraft · awaiting selection"
+		case row.ICAO != v.Target.ICAO:
+			row.Reason = "Nearest eligible aircraft · awaiting selection"
+		case v.State == "Waiting for clear slew path":
+			if v.Camera.Elevation < site.MinElevation || v.Camera.Elevation > site.MaxElevation {
+				row.Reason = "Camera outside tracking limits"
+			} else {
+				row.Reason = "Path too close to the Sun"
+			}
+		default:
+			row.Reason = v.State
+		}
+	}
+	for _, m := range s.flights.Snapshot() {
+		if !seen[m.ICAO] {
+			rows = append(rows, flight.Candidate{Target: flight.Target{ICAO: m.ICAO, Callsign: m.Callsign},
+				Reason: "Map only · no recent local SDR frames"})
+		}
+	}
+	return rows
 }
 func (r *planeRun) readPointing(ctx context.Context) error {
+	if r.settings.UseSky && !r.state.Alignment.usable(r.host, r.settings.Site, time.Now()) {
+		return errors.New("alignment expired. Align again")
+	}
 	var az, el float64
 	var err error
 	if r.settings.MotorFeedback {
@@ -199,6 +392,9 @@ func (r *planeRun) readPointing(ctx context.Context) error {
 		return errors.New("invalid calibrated pointing")
 	}
 	r.state.Camera = flight.Angles{Azimuth: math.Mod(az+360, 360), Elevation: el}
+	if r.inTrackingRange() {
+		r.enteringRange = false
+	}
 	return nil
 }
 func (r *planeRun) loop(ctx context.Context) (err error) {
@@ -214,6 +410,15 @@ func (r *planeRun) loop(ctx context.Context) (err error) {
 	}()
 	// Do not cancel a WebSocket read in flight. That would also close the
 	// connection needed to stop the camera. Each command has its own deadline.
+	if r.settings.Landmark != nil {
+		return (&landmarkRun{planeRun: r, control: d}).alignLandmark(ctx)
+	}
+	if r.settings.DayAlign {
+		return r.alignDay(ctx)
+	}
+	if r.settings.AlignOnly {
+		return r.alignSky(ctx)
+	}
 	ioctx := context.WithoutCancel(ctx)
 	if r.settings.HomeOnly || (!r.settings.Test && r.settings.MotorFeedback && r.settings.TravelClear) {
 		positions, err := d.HomeMotors(ctx, r.show)
@@ -230,6 +435,9 @@ func (r *planeRun) loop(ctx context.Context) (err error) {
 		if err = r.readPointing(ioctx); err != nil {
 			return err
 		}
+	}
+	if err = r.checkStartLimits(); err != nil {
+		return err
 	}
 	if ctx.Err() != nil {
 		return nil
@@ -283,6 +491,53 @@ func (r *planeRun) loop(ctx context.Context) (err error) {
 	}
 	return nil
 }
+func (r *planeRun) inTrackingRange() bool {
+	el := r.state.Camera.Elevation
+	return el >= r.settings.MinElevation && el <= r.settings.MaxElevation
+}
+
+func (r *planeRun) checkStartLimits() error {
+	if !r.settings.UseSky || r.state.Alignment.Landmark == nil || r.inTrackingRange() {
+		return nil
+	}
+	if !r.settings.IgnoreStartLimits {
+		return errOutsideTracking
+	}
+	r.enteringRange = true
+	return nil
+}
+
+// Enter vertically before normal aiming. Return to the outer loop after each
+// step so a stale, ambiguous or missing target cannot sustain motion.
+func (r *planeRun) stepIntoRange(ctx, ioctx context.Context, now time.Time) error {
+	a := r.state.Camera
+	direction := r.settings.EntryDirection(a, now)
+	if direction == 0 {
+		return errEntryBlocked
+	}
+	r.show("Moving vertically into tracking range")
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := r.device.Step(ioctx, 0, 5*direction*r.settings.ElScale); err != nil {
+		return err
+	}
+	if err := waitPlane(ctx, 450*time.Millisecond); err != nil {
+		return err
+	}
+	if err := r.readPointing(ioctx); err != nil {
+		return err
+	}
+	return verifyEntryStep(a, r.state.Camera, direction)
+}
+
+func verifyEntryStep(a, b flight.Angles, direction float64) error {
+	if math.Abs((b.Elevation-a.Elevation)*direction-.30) > .025 || math.Abs(math.Remainder(b.Azimuth-a.Azimuth, 360)) > .025 {
+		return errors.New("unexpected motor motion entering tracking range. Check landmark alignment")
+	}
+	return nil
+}
+
 func (r *planeRun) aim(ctx, ioctx context.Context) (bool, error) {
 	settled := 0
 	var previous flight.Angles
@@ -297,6 +552,9 @@ func (r *planeRun) aim(ctx, ioctx context.Context) (bool, error) {
 		}
 		r.state.Target = t
 		a := r.state.Camera
+		if r.enteringRange {
+			return false, r.stepIntoRange(ctx, ioctx, time.Now())
+		}
 		if step > 0 && settled == 0 {
 			if flight.Separation(previous, a) < 0.02 || flight.Separation(a, t.Angles) > flight.Separation(previous, t.Angles)+0.2 {
 				stalled++
@@ -312,8 +570,15 @@ func (r *planeRun) aim(ctx, ioctx context.Context) (bool, error) {
 			r.show("Waiting for clear slew path")
 			return false, nil
 		}
-		r.show("Aiming")
+		if t.SearchOnly {
+			r.show("Searching predicted position · waiting for a fresh fix")
+		} else {
+			r.show("Aiming")
+		}
 		if flight.Separation(a, t.Angles) < 0.6 {
+			if t.SearchOnly {
+				return false, nil
+			}
 			settled++
 			if settled == 2 {
 				return true, nil
@@ -323,7 +588,12 @@ func (r *planeRun) aim(ctx, ioctx context.Context) (bool, error) {
 			if ctx.Err() != nil {
 				return false, nil
 			}
-			if err := r.device.Step(ioctx, math.Remainder(t.Azimuth-a.Azimuth, 360), t.Elevation-a.Elevation); err != nil {
+			dx, dy := math.Remainder(t.Azimuth-a.Azimuth, 360), t.Elevation-a.Elevation
+			if r.settings.MotorFeedback {
+				dx *= math.Copysign(1, r.settings.AzScale)
+				dy *= math.Copysign(1, r.settings.ElScale)
+			}
+			if err := r.device.Step(ioctx, dx, dy); err != nil {
 				return false, err
 			}
 		}
@@ -346,9 +616,10 @@ func (r *planeRun) capture(ctx, ioctx context.Context) (err error) {
 	}
 	if !r.settings.Test {
 		t, ambiguous := r.nearest()
-		if ambiguous || t.ICAO != r.state.Target.ICAO || flight.Separation(r.state.Camera, t.Angles) > 1 || !r.settings.ClearPath(r.state.Camera, t.Angles, time.Now()) {
+		if ambiguous || !t.CanCapture(time.Now()) || t.ICAO != r.state.Target.ICAO || flight.Separation(r.state.Camera, t.Angles) > 1 || !r.settings.ClearPath(r.state.Camera, t.Angles, time.Now()) {
 			return nil
 		}
+		r.state.Target = t
 	}
 	if ctx.Err() != nil {
 		return nil
@@ -364,7 +635,7 @@ func (r *planeRun) capture(ctx, ioctx context.Context) (err error) {
 	if err = r.s.saveCapture(c); err != nil {
 		return err
 	}
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || (!c.Test && !r.state.Target.CanCapture(time.Now())) {
 		r.s.discardEmpty(c)
 		return nil
 	}
@@ -430,7 +701,7 @@ func (r *planeRun) capture(ctx, ioctx context.Context) (err error) {
 				return err
 			}
 			t, ambiguous := r.nearest()
-			if ambiguous || t.ICAO != r.state.Target.ICAO {
+			if ambiguous || !t.CanCapture(time.Now()) || t.ICAO != r.state.Target.ICAO {
 				c.Reason = "nearest aircraft changed, stale or ambiguous"
 				return nil
 			}

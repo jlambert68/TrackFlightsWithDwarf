@@ -3,6 +3,7 @@ package dwarf
 import (
 	"encoding/hex"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -79,6 +80,12 @@ func TestControlHandoff(t *testing.T) {
 				stops.Add(1)
 				reply(15275, 2, nil)
 			case 14007, 14008:
+				if id == 14007 {
+					angle := q.message(7).number(1)
+					if angle == nil || math.Abs(*angle-26.565051177) > 0.0001 {
+						t.Error("wrong joystick axes for 2 rotation, 1 pitch")
+					}
+				}
 				if armed {
 					t.Error("motion during detection")
 				}
@@ -138,5 +145,98 @@ func TestAlbumIdentity(t *testing.T) {
 	}
 	if err := VerifyFile(t.Context(), t.TempDir()+"/missing", 100); err == nil {
 		t.Fatal("accepted missing recording")
+	}
+}
+
+func TestRestoreAlignmentAfterDisconnect(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		reconnectedMode int
+		wantWrites      int32
+		wantError       bool
+	}{
+		{"restore idle camera", 6, 1, false},
+		{"lost acknowledgement", 1, 0, false},
+		{"someone changed mode", 3, 0, true},
+		{"busy camera", 6, 0, true},
+		{"rejected", 6, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var connections, writes atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := websocket.Accept(w, r, nil)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer conn.CloseNow()
+				fresh := connections.Add(1) > 1
+				mode := 1
+				if fresh {
+					mode = tc.reconnectedMode
+				}
+				for {
+					_, data, err := conn.Read(r.Context())
+					if err != nil {
+						return
+					}
+					q := decodeMessage(data)
+					id := q.int(5)
+					var body []byte
+					switch id {
+					case deviceStateCommand:
+						var active []byte
+						if fresh && tc.name == "busy camera" {
+							active = []byte{8, 1}
+						}
+						body = embedded([]byte{8, byte(mode)}, 2, embedded(nil, 1, active))
+						body = embedded(body, 6, []byte{34, 4, 8, 9, 32, 1, 74, 2, 8, 100})
+						body = embedded(body, 8, []byte{10, 0})
+					case 16404:
+						if fresh {
+							t.Error("unexpected camera setup on reconnect")
+						}
+					case 16402:
+						requested := q.message(7).int(1)
+						if !fresh && requested == 1 {
+							if tc.name != "rejected" {
+								return
+							} // lose the socket mid-restore
+							body = []byte{8, 42}
+						} else {
+							if fresh {
+								if requested != 1 {
+									t.Error("unexpected mode")
+								}
+								writes.Add(1)
+							}
+							mode = requested
+						}
+					default:
+						t.Errorf("unexpected command %d", id)
+						return
+					}
+					packet := embedded(appendInt(appendInt(nil, 5, uint64(id)), 6, 3), 7, body)
+					if conn.Write(r.Context(), websocket.MessageBinary, packet) != nil {
+						return
+					}
+				}
+			}))
+			defer server.Close()
+			c := &Client{socketURL: "ws" + strings.TrimPrefix(server.URL, "http"), http: server.Client()}
+			d, err := c.Connect(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer d.Close()
+			restore, err := d.AlignmentMode(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = restore()
+			if (err != nil) != tc.wantError || writes.Load() != tc.wantWrites || (connections.Load() == 1) != (tc.name == "rejected") {
+				t.Fatal(err, connections.Load(), writes.Load())
+			}
+		})
 	}
 }

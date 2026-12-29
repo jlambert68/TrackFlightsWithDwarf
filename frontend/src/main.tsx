@@ -6,6 +6,7 @@ import { useAircraftMetadata, useFlightTraces } from './useFlightTraces'
 import { useReplayTracks } from './useReplayTracks'
 import type { TrackPoint } from './trackHistory'
 import { ObjectTracking } from './components/ObjectTracking'
+import { PlaneStatusProvider, useCameraRay } from './components/PlaneTracking'
 import { DwarfCamera } from './components/DwarfCamera'
 import type { DwarfPointingInput } from './components/DwarfCamera'
 import { TrackingEvents } from './components/TrackingEvents'
@@ -133,6 +134,7 @@ function ReplayView({ active }: { active: boolean }) {
 }
 
 function FlightMapView() {
+  const cameraRay = useCameraRay()
   const [distances, setDistances] = useState<AircraftDistances | null>(null)
   const [state, setState] = useState<LiveState | null>(null), [connected, setConnected] = useState(false), [selected, setSelected] = useState<string | null>(null), [config, setConfig] = useState<AppConfig | null>(null), [saving, setSaving] = useState(false), [configMessage, setConfigMessage] = useState('')
   useEffect(() => {
@@ -155,14 +157,27 @@ function FlightMapView() {
   const { traces: onlineTraces, status: traceStatus } = useFlightTraces(liveSignals, 0, true, (config?.flight.historyLookbackMinutes ?? 5) > 0)
   return <section className="flight-map-workspace">
     <header className="map-toolbar"><div><span className={connected ? 'connection online' : 'connection'}></span>{connected ? 'Live stream connected' : 'Connecting to live stream…'}</div><div role="status">{!connected ? 'SDR status unavailable' : state?.sdrSignal === 'receiving' ? 'SDR signal detected' : state?.sdrSignal === 'no_signal' ? 'SDR running · no recent ADS-B signal' : state?.sdrSignal === 'receiver_unavailable' ? 'SDR receiver unavailable' : state?.sdrSignal === 'disconnected' ? 'SDR service disconnected' : 'SDR signal status unknown'}</div>{config?.flight.nostrEnabled && <div role="status">{state?.nostrStatus === 'connected' ? 'Nostr relay connected' : state?.nostrStatus === 'connecting' ? 'Connecting to Nostr relay…' : 'Nostr relay disconnected'}</div>}{traceStatus && <div>{traceStatus}</div>}<AircraftVisibilityControl config={config}/></header>
-    <div className="map-layout"><Suspense fallback={<div className="globe-loading" role="status">Loading flight globe…</div>}><FlightGlobe liveAlerts={connected && !!state?.liveAvailable} externalTrails={onlineTraces} trails={liveSignals} aircraft={aircraft.filter(a => a.positionReady)} receiver={state?.receiver ? { ...state.receiver, name: config?.flight.homeName || state.receiver.name } : undefined} tileURL={config?.flight.tileUrl} terrainURL={config?.flight.terrainUrl} terrainHeightMultiplier={config?.flight.terrainHeightMultiplier} showAirports={config?.flight.showAirports} selected={selected} onSelect={setSelected} onDistances={setDistances} title="Live 3D flight map"/></Suspense><aside className="aircraft-panel"><div className="panel-heading"><h2>Aircraft</h2><span>{state?.aircraft.length ?? 0}</span></div><div className="aircraft-rows">{aircraft.length === 0 ? <p className="muted">No ADS-B frames received.</p> : aircraft.slice().sort((a,b) => (b.altitudeFeet ?? 0) - (a.altitudeFeet ?? 0)).map(a => <button key={a.icao} className={selected === a.icao ? 'selected' : ''} onClick={() => setSelected(a.icao)}><strong>{a.callsign || a.registration || a.icao}</strong><small>{a.positionReady ? `${a.altitudeFeet?.toLocaleString() ?? '—'} ft · ${Math.round(a.speedKnots ?? 0)} kt` : 'Awaiting position decode'}</small></button>)}</div></aside></div>
+    <div className="map-layout"><Suspense fallback={<div className="globe-loading" role="status">Loading flight globe…</div>}><FlightGlobe cameraRay={cameraRay} liveAlerts={connected && !!state?.liveAvailable} externalTrails={onlineTraces} trails={liveSignals} aircraft={aircraft.filter(a => a.positionReady)} receiver={state?.receiver ? { ...state.receiver, name: config?.flight.homeName || state.receiver.name } : undefined} tileURL={config?.flight.tileUrl} terrainURL={config?.flight.terrainUrl} terrainHeightMultiplier={config?.flight.terrainHeightMultiplier} showAirports={config?.flight.showAirports} selected={selected} onSelect={setSelected} onDistances={setDistances} title="Live 3D flight map"/></Suspense><aside className="aircraft-panel"><div className="panel-heading"><h2>Aircraft</h2><span>{state?.aircraft.length ?? 0}</span></div><div className="aircraft-rows">{aircraft.length === 0 ? <p className="muted">No ADS-B frames received.</p> : aircraft.slice().sort((a,b) => (b.altitudeFeet ?? 0) - (a.altitudeFeet ?? 0)).map(a => <button key={a.icao} className={selected === a.icao ? 'selected' : ''} onClick={() => setSelected(a.icao)}><strong>{a.callsign || a.registration || a.icao}</strong><small>{a.positionReady ? `${a.altitudeFeet?.toLocaleString() ?? '—'} ft · ${Math.round(a.speedKnots ?? 0)} kt` : 'Awaiting position decode'}</small></button>)}</div></aside></div>
     {config && <details className="map-settings"><summary>Map configuration</summary><div><label className="checkbox"><input type="checkbox" checked={config.flight.nostrEnabled ?? true} onChange={e => updateFlightSetting('nostrEnabled', e.target.checked)}/> Receive flights from Nostr relay</label><label>Nostr relay URL<input value={config.flight.nostrRelayUrl ?? 'ws://127.0.0.1:7447'} onChange={e => updateFlightSetting('nostrRelayUrl', e.target.value)} placeholder="ws://host:7447"/></label><label>Publisher public key (optional)<input value={config.flight.nostrPublisher ?? ''} onChange={e => updateFlightSetting('nostrPublisher', e.target.value)} placeholder="64-character hex public key"/><small>Leave blank to accept all publishers.</small></label><label>Home name<input value={config.flight.homeName ?? ''} onChange={e => updateFlightSetting('homeName', e.target.value)}/></label><label>Home latitude<input type="number" min="-90" max="90" step="any" value={config.flight.latitude ?? 0} onChange={e => updateFlightSetting("latitude", Number(e.target.value))}/></label><label>Home longitude<input type="number" min="-180" max="180" step="any" value={config.flight.longitude ?? 0} onChange={e => updateFlightSetting("longitude", Number(e.target.value))}/></label><label>Internet history service URL<input value={config.flight.historyBaseUrl ?? "https://adsb.lol"} onChange={e => updateFlightSetting("historyBaseUrl", e.target.value)}/></label><label>Internet history lookback (minutes; 0 disables)<input type="number" min="0" max="1440" step="1" value={config.flight.historyLookbackMinutes ?? 5} onChange={e => updateFlightSetting("historyLookbackMinutes", Number(e.target.value))}/></label><label>Tile template<input value={config.flight.tileUrl ?? ''} onChange={e => updateFlightSetting('tileUrl', e.target.value)} placeholder="https://…/{z}/{x}/{y}.png"/></label><label>Terrain endpoint<input value={config.flight.terrainUrl ?? ''} onChange={e => updateFlightSetting('terrainUrl', e.target.value)}/></label><label>Terrain height multiplier<input type="number" min="0.1" max="20" step="0.1" value={config.flight.terrainHeightMultiplier ?? 1} onChange={e => updateFlightSetting("terrainHeightMultiplier", Number(e.target.value))}/><small>1× is actual height; larger values emphasize relief.</small><label>Weather grid spacing (km)<input type="number" min="3" max="50" step="1" value={config.flight.weatherGridSpacingKm === 0 ? '' : config.flight.weatherGridSpacingKm ?? 10} onChange={e => updateFlightSetting('weatherGridSpacingKm', Number(e.target.value))}/></label></label><label className="checkbox"><input type="checkbox" checked={config.flight.showAirports ?? true} onChange={e => updateFlightSetting('showAirports', e.target.checked)}/> Show Arlanda and Bromma markers</label><label className="checkbox"><input type="checkbox" checked={config.flight.hostBellEnabled === true} onChange={e => updateFlightSetting("hostBellEnabled", e.target.checked)}/> Enable host sight bell</label><button onClick={() => void saveMapConfig()} disabled={saving}>{saving ? 'Saving…' : 'Save map configuration'}</button><small>{configMessage}</small></div></details>}
     {selectedAircraft && <AircraftDetails aircraft={selectedAircraft} distances={distances} traceStatus={traceStatus} onClose={() => setSelected(null)}/>}
   </section>
 }
 
 function App() {
-  const [active, setActive] = useState('Overview')
+  const [active, setActive] = useState(location.hash === '#landmark' ? 'DWARF camera' : 'Overview')
+  useEffect(() => {
+    const openLandmark = () => {
+      if (location.hash === '#landmark') setActive('DWARF camera')
+    }
+    window.addEventListener('hashchange', openLandmark)
+    return () => window.removeEventListener('hashchange', openLandmark)
+  }, [])
+  function navigate(section: string) {
+    if (location.hash === '#landmark') history.replaceState(null, '', location.pathname + location.search)
+    setActive(section)
+    if (section === 'Flight replay') setReplayVisited(true)
+    if (section === 'DWARF camera') window.scrollTo(0, 0)
+  }
   const [replayVisited, setReplayVisited] = useState(false)
   const [dwarfPointing, setDwarfPointing] = useState<DwarfPointingInput>({ azimuth: '', elevation: '' })
   const [status, setStatus] = useState<Status | null>(null)
@@ -188,12 +203,14 @@ function App() {
     return <main><h1>Backend is shutting down</h1><p>Start TrackFlights again to reconnect.</p></main>
   }
 
-  return <div className="shell"><aside><strong>◉ TrackFlights</strong><nav>{sections.map(section => <button className={active === section ? 'active' : ''} onClick={() => { setActive(section); if (section === 'Flight replay') setReplayVisited(true) }} key={section}>{section}</button>)}</nav>{status?.canShutdownBackend && <div className="backend-control">
+  return <PlaneStatusProvider visible={active === 'DWARF camera'} mapVisible={active === 'Flight map'}>
+    <div className="shell"><aside><strong>◉ TrackFlights</strong><nav>{sections.map(section => <button className={active === section ? 'active' : ''} onClick={() => navigate(section)} key={section}>{section}</button>)}</nav>{status?.canShutdownBackend && <div className="backend-control">
     <button type="button" disabled={shutdown === 'requesting'} onClick={() => void shutdownBackend()}>
       {shutdown === 'requesting' ? 'Shutting down…' : 'Shut down backend'}
     </button>
     {shutdown === 'failed' && <span className="error" role="alert">Could not shut down the backend.</span>}
   </div>}<small>{status ? `${status.accessMode} · ${status.services.tracking}` : 'Checking system…'}</small></aside><main><p className="eyebrow">OBSERVATORY CONSOLE</p><h1>{active}</h1>{error ? <p className="error">Unable to load system status: {error}</p> : active === 'Overview' ? <div className="cards">{Object.entries(status?.services ?? {}).map(([name, state]) => <article key={name}><h2>{name}</h2><p>{state}</p></article>)}</div> : active === 'Flight map' ? <FlightMapView/> : active === 'DWARF camera' ? <DwarfCamera pointing={dwarfPointing} onPointingChange={setDwarfPointing} showConnection/> : active === 'Object tracking' ? <ObjectTracking pointing={dwarfPointing} onPointingChange={setDwarfPointing}/> : active === 'Events' ? <TrackingEvents/> : active === 'Nostr' ? <NostrMonitor/> : active === 'Flight replay' ? null : <section className="workspace">This workspace is ready for the {active.toLowerCase()} service migration.</section>}{replayVisited && <div hidden={active !== 'Flight replay'}><ReplayView active={active === 'Flight replay'}/></div>}</main></div>
+  </PlaneStatusProvider>
 }
 function useState<T>(value: T) { return React.useState<T>(value) }
 function useEffect(effect: React.EffectCallback, dependencies: React.DependencyList) { return React.useEffect(effect, dependencies) }

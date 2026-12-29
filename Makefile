@@ -259,3 +259,9 @@ blossom-check: ## Check the Blossom server's HTTP landing page.
 
 clean: ## Remove generated build artifacts and local Go cache.
 	rm -rf $(BIN_DIR) $(CURDIR)/.cache frontend/node_modules frontend/dist
+
+.PHONY: install-sky
+install-sky: ## Install the optional offline star solver and its catalog for the DWARF wide lens.
+	$(PYTHON) -m venv .cache/sky-venv
+	.cache/sky-venv/bin/python -m pip install 'astropy>=6,<9' 'numpy>=1.26,<3' 'scipy>=1.11,<2' 'pillow>=10,<14'
+	.cache/sky-venv/bin/python -m pip install --no-deps 'tetra3 @ https://codeload.github.com/esa/tetra3/zip/f9fa2eb9a32a5efc529e2d86f0b59f35b1e9028d#sha256=6a4731ad68ef25fe1c591699ce5ab220ecb08673af36fd8128654671b34500a6'
